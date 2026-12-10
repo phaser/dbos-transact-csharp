@@ -66,7 +66,7 @@ public sealed class SqliteStepsDao : StepsDao
             SELECT
                 @WorkflowId, @FunctionId, @FunctionName, @Output, @Error, @ChildWorkflowId, @StartedAt, @CompletedAt, @Serialization
             WHERE @OwnerXid IS NULL
-               OR EXISTS (SELECT 1 FROM workflow_status WHERE workflow_uuid = @WorkflowId AND owner_xid = @OwnerXid)
+               OR EXISTS (SELECT 1 FROM workflow_status WHERE workflow_uuid = @WorkflowId AND owner_xid = @OwnerXid AND status = 'PENDING')
             """;
         var inserted = await connection.ExecuteAsync(new CommandDefinition(sql, new
         {
@@ -82,11 +82,12 @@ public sealed class SqliteStepsDao : StepsDao
             OwnerXid = ownerXid,
         }, cancellationToken: ct));
 
-        // Nothing inserted: the step was already recorded, or this execution no longer owns the workflow.
+        // Nothing inserted: the step was already recorded, or this execution no longer owns the workflow (claimed again,
+        // cancelled or finished).
         if (inserted == 0 && ownerXid is not null)
         {
             var owner = await connection.QuerySingleOrDefaultAsync<string?>(new CommandDefinition(
-                "SELECT owner_xid FROM workflow_status WHERE workflow_uuid = @WorkflowId",
+                "SELECT owner_xid FROM workflow_status WHERE workflow_uuid = @WorkflowId AND status = 'PENDING'",
                 new { WorkflowId = result.WorkflowId }, cancellationToken: ct));
             if (owner != ownerXid)
                 throw new DbosWorkflowOwnershipLostException(result.WorkflowId);

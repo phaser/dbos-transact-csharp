@@ -18,16 +18,32 @@ public abstract class WorkflowDao
         CancellationToken ct = default);
 
     /// <summary>
-    /// Records the workflow's output. With an <paramref name="ownerXid" />, only while the row still holds that owner
-    /// token; otherwise throws <see cref="Exceptions.DbosWorkflowOwnershipLostException" />.
+    /// Records the workflow's output. With an <paramref name="ownerXid" />, only while the row is PENDING and still holds
+    /// that owner token; otherwise throws <see cref="Exceptions.DbosWorkflowOwnershipLostException" />.
     /// </summary>
     public abstract Task RecordWorkflowOutputAsync(string workflowId, string? result, string? ownerXid, CancellationToken ct = default);
 
     /// <summary>
-    /// Records the workflow's error. With an <paramref name="ownerXid" />, only while the row still holds that owner
-    /// token; otherwise throws <see cref="Exceptions.DbosWorkflowOwnershipLostException" />.
+    /// Records the workflow's error. With an <paramref name="ownerXid" />, only while the row is PENDING and still holds
+    /// that owner token; otherwise throws <see cref="Exceptions.DbosWorkflowOwnershipLostException" />.
     /// </summary>
     public abstract Task RecordWorkflowErrorAsync(string workflowId, string? errorPayload, string? ownerXid, CancellationToken ct = default);
+
+    /// <summary>What a claimed start reads of its row: its state, owner token, attempts, deadline and serialization.</summary>
+    public abstract Task<WorkflowClaim?> GetWorkflowClaimAsync(string workflowId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Marks the workflow MAX_RECOVERY_ATTEMPTS_EXCEEDED, keeping its queue and clearing its owner, only while it is
+    /// PENDING under <paramref name="ownerXid" />. Returns whether it did. Port of Java's
+    /// <c>WorkflowDAO.deadLetterWorkflows</c>, guarded by the claim's token.
+    /// </summary>
+    public abstract Task<bool> DeadLetterOwnedWorkflowAsync(string workflowId, string ownerXid, CancellationToken ct = default);
+
+    /// <summary>
+    /// Cancels the workflow and clears its owner, only while it is PENDING under <paramref name="ownerXid" />. Returns
+    /// whether it did. Port of Java's <c>WorkflowDAO.cancelOwnedWorkflow</c>.
+    /// </summary>
+    public abstract Task<bool> CancelOwnedWorkflowAsync(string workflowId, string ownerXid, CancellationToken ct = default);
 
     public abstract Task<WorkflowStatus?> GetWorkflowStatusAsync(string workflowId, CancellationToken ct = default);
 
@@ -51,6 +67,10 @@ public abstract class WorkflowDao
 
     public abstract Task<string?> CheckChildWorkflowAsync(string workflowId, int functionId, CancellationToken ct = default);
 
+    /// <summary>
+    /// Cancels the workflows that are PENDING, ENQUEUED or DELAYED, and clears their owner token, so an execution still
+    /// running one of them can record nothing more.
+    /// </summary>
     public abstract Task CancelWorkflowsAsync(IReadOnlyList<string> workflowIds, CancellationToken ct = default);
 
     public abstract Task ResumeWorkflowsAsync(IReadOnlyList<string> workflowIds, string? queueName, CancellationToken ct = default);

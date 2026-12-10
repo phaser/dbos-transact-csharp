@@ -12,11 +12,22 @@ public abstract class QueuesDao
 
     public abstract Task<IReadOnlyList<string>> GetQueuePartitionsAsync(string queueName, CancellationToken ct = default);
 
+    /// <summary>
+    /// Claims ENQUEUED workflows of <paramref name="queue" /> for <paramref name="executorId" /> within the queue's
+    /// limits, and returns their IDs. Each claimed row becomes PENDING with <paramref name="ownerXid" /> as its owner
+    /// token and one more recovery attempt, in the same statement that takes it, so the execution that holds the token
+    /// is the one that may start it. Only rows of <paramref name="appVersion" /> or of none, and, when
+    /// <paramref name="workflowNames" /> is not null, only rows whose fully qualified name
+    /// (<c>name/class/instance</c>) is in it: a row this executor cannot run stays ENQUEUED and takes no concurrency
+    /// slot. Port of Java's <c>QueuesDAO.startQueuedWorkflows</c>, with the registration filter added.
+    /// </summary>
     public abstract Task<IReadOnlyList<string>> GetAndStartQueuedWorkflowsAsync(
         Queue queue,
         string executorId,
         string? appVersion,
         string? partitionKey,
+        string ownerXid,
+        IReadOnlyCollection<string>? workflowNames,
         CancellationToken ct = default);
 
     /// <summary>

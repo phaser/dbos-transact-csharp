@@ -69,10 +69,15 @@ public sealed class SqliteQueuesDao : QueuesDao
 
     public override async Task<IReadOnlyList<string>> GetAndStartQueuedWorkflowsAsync(
         Queue queue, string executorId, string? appVersion, string? partitionKey,
+        string ownerXid, IReadOnlyCollection<string>? workflowNames,
         CancellationToken ct = default)
     {
+        ArgumentException.ThrowIfNullOrEmpty(ownerXid);
         if (string.IsNullOrEmpty(partitionKey))
             partitionKey = null;
+        // An executor with no registered workflow can run nothing it would claim.
+        if (workflowNames is { Count: 0 })
+            return Array.Empty<string>();
 
         await using var connection = _connectionFactory();
         await connection.OpenAsync(ct).ConfigureAwait(false);
@@ -169,6 +174,9 @@ public sealed class SqliteQueuesDao : QueuesDao
             """);
         if (partitionKey is not null)
             selectSql.Append(" AND queue_partition_key = @PartitionKey");
+        // Only what this executor has registered: any other row stays ENQUEUED for an executor that can run it.
+        if (workflowNames is not null)
+            selectSql.Append(" AND (COALESCE(name, '') || '/' || COALESCE(class_name, '') || '/' || COALESCE(config_name, '')) IN @WorkflowNames");
         selectSql.Append(' ').Append(orderClause).Append(" LIMIT @MaxTasks");
 
         var dequeuedIds = (await connection.QueryAsync<string>(
@@ -179,22 +187,26 @@ public sealed class SqliteQueuesDao : QueuesDao
                 AppVersion = appVersion,
                 PartitionKey = partitionKey,
                 MaxTasks = maxTasks,
+                WorkflowNames = workflowNames?.ToArray(),
             }, transaction: tx, cancellationToken: ct)).ConfigureAwait(false)).ToList();
 
-        // 4. UPDATE selected workflows to PENDING
+        // 4. UPDATE selected workflows to PENDING. The claim installs the owner token and counts the attempt in the
+        // same statement, so the start that follows runs only under this token (as Java's startQueuedWorkflows).
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         const string updateSql = """
             UPDATE workflow_status
                SET status = @Pending,
                    application_version = @AppVersion,
                    executor_id = @ExecutorId,
+                   owner_xid = @OwnerXid,
+                   recovery_attempts = recovery_attempts + 1,
                    started_at_epoch_ms = @Now,
                    workflow_deadline_epoch_ms = CASE
                        WHEN workflow_timeout_ms IS NOT NULL AND workflow_deadline_epoch_ms IS NULL
                        THEN @Now + workflow_timeout_ms
                        ELSE workflow_deadline_epoch_ms
                    END
-             WHERE workflow_uuid = @WorkflowId
+             WHERE workflow_uuid = @WorkflowId AND status = @Enqueued
             """;
 
         var updated = new List<string>();
@@ -203,15 +215,18 @@ public sealed class SqliteQueuesDao : QueuesDao
             if (queue.RateLimit is not null && updated.Count + numRecentQueries >= queue.RateLimit.Limit)
                 break;
 
-            await connection.ExecuteAsync(new CommandDefinition(updateSql, new
+            var claimed = await connection.ExecuteAsync(new CommandDefinition(updateSql, new
             {
                 Pending = WorkflowState.Pending.ToDbString(),
+                Enqueued = WorkflowState.Enqueued.ToDbString(),
                 AppVersion = appVersion,
                 ExecutorId = executorId,
+                OwnerXid = ownerXid,
                 Now = now,
                 WorkflowId = id,
             }, transaction: tx, cancellationToken: ct)).ConfigureAwait(false);
-            updated.Add(id);
+            if (claimed == 1)
+                updated.Add(id);
         }
 
         if (updated.Count > 0)

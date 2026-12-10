@@ -195,6 +195,20 @@ file sealed class GatedRetryingWorkflowHost
     }
 }
 
+// A step that waits for the test inside itself, after it was admitted and before its result is recorded: an execution
+// the test can hold in the middle of a step.
+file sealed class GatedStepService : ITestStepService
+{
+    public RecoveryGate Gate { get; } = new();
+
+    public async Task<int> AddOneAsync(int value)
+    {
+        Gate.Reached.TrySetResult();
+        await Gate.Release.Task;
+        return value + 1;
+    }
+}
+
 file sealed class CountingRetryableStepService : IRetryableStepService
 {
     private int _invocations;
@@ -215,7 +229,7 @@ file sealed record RecoveryRunner(DbosExecutor Executor, OffsetStepService Steps
         typeof(GatedWorkflowHost).GetMethod(nameof(GatedWorkflowHost.RunAsync))!;
 
     public static RecoveryRunner Start(
-        SystemDatabase db, string executorId, string appVersion, int offset, int maxRecoveryAttempts = 3, bool stepAfterGate = true)
+        SystemDatabase db, string executorId, string? appVersion, int offset, int maxRecoveryAttempts = 3, bool stepAfterGate = true)
     {
         var steps = new OffsetStepService(offset);
         var executor = new DbosExecutor(db, DbosJsonSerializer.Instance, executorId: executorId, appVersion: appVersion);
@@ -233,14 +247,32 @@ file sealed record RecoveryRunner(DbosExecutor Executor, OffsetStepService Steps
         return new RecoveryRunner(executor, steps, gate, workflow);
     }
 
-    // Enqueues the workflow on its own queue and claims it for this executor: a PENDING workflow of a queue.
-    public async Task<string> ClaimedOnQueueAsync(SystemDatabase db, string queueName, int n)
+    // Enqueues the workflow on its own queue and claims it for this executor, as its queue service does: a PENDING
+    // workflow of a queue, held by the claim's token.
+    public async Task<(string Id, string Token)> ClaimedOnQueueAsync(SystemDatabase db, string queueName, int n)
     {
         var handle = await Executor.StartWorkflowAsync<int>(Workflow, args: [n], options: new StartWorkflowOptions { QueueName = queueName });
+        var token = Guid.NewGuid().ToString();
         var claimed = await db.GetAndStartQueuedWorkflowsAsync(
-            new Queue(queueName), Executor.ExecutorId, Executor.LatestApplicationVersion, partitionKey: null);
+            new Queue(queueName), Executor.ExecutorId, Executor.LatestApplicationVersion, partitionKey: null, token,
+            Executor.RegisteredWorkflowNames);
         Assert.Equal([handle.WorkflowId], claimed);
-        return handle.WorkflowId;
+        return (handle.WorkflowId, token);
+    }
+
+    // An ENQUEUED row of the gated workflow on a queue, with inputs written as another process (or runtime) wrote them.
+    public async Task<string> EnqueuedRowAsync(SystemDatabase db, string queueName, string? inputs, string serialization)
+    {
+        var id = Guid.NewGuid().ToString();
+        await db.InitWorkflowStatusAsync(
+            new WorkflowStatusInternal(
+                WorkflowId: id, WorkflowName: Workflow.WorkflowName, ClassName: Workflow.ClassName, InstanceName: null,
+                QueueName: queueName, DeduplicationId: null, Priority: null, QueuePartitionKey: null, Delay: null,
+                AuthenticatedUser: null, AssumedRole: null, AuthenticatedRoles: null, Inputs: inputs,
+                ExecutorId: Executor.ExecutorId, AppVersion: Executor.LatestApplicationVersion, AppId: null,
+                Timeout: null, Deadline: null, ParentWorkflowId: null, Serialization: serialization),
+            maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
+        return id;
     }
 }
 
@@ -257,19 +289,25 @@ file static class DbosExecutorTests
         (await db.GetWorkflowStatusAsync(workflowId))!;
 
     // A row left PENDING by a direct start in a process that stopped.
-    private static async Task<string> SeedPendingAsync(SystemDatabase db, string executorId, string appVersion)
+    private static async Task<string> SeedPendingAsync(
+        SystemDatabase db, string executorId, string? appVersion, string workflowName = nameof(GatedWorkflowHost.RunAsync)) =>
+        (await SeedOwnedAsync(db, executorId, appVersion, workflowName)).Id;
+
+    // As SeedPendingAsync, with the owner token of the start that wrote it.
+    private static async Task<(string Id, string Token)> SeedOwnedAsync(
+        SystemDatabase db, string executorId, string? appVersion, string workflowName = nameof(GatedWorkflowHost.RunAsync))
     {
         var id = Guid.NewGuid().ToString();
-        await db.InitWorkflowStatusAsync(
+        var start = await db.InitWorkflowStatusAsync(
             new WorkflowStatusInternal(
-                WorkflowId: id, WorkflowName: nameof(GatedWorkflowHost.RunAsync), ClassName: nameof(GatedWorkflowHost),
+                WorkflowId: id, WorkflowName: workflowName, ClassName: nameof(GatedWorkflowHost),
                 InstanceName: null, QueueName: null, DeduplicationId: null, Priority: null, QueuePartitionKey: null,
                 Delay: null, AuthenticatedUser: null, AssumedRole: null, AuthenticatedRoles: null,
                 Inputs: DbosJsonSerializer.Instance.Serialize(new object?[] { 5 }),
                 ExecutorId: executorId, AppVersion: appVersion, AppId: null, Timeout: null, Deadline: null,
                 ParentWorkflowId: null, Serialization: DbosJsonSerializer.Instance.Name),
             maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
-        return id;
+        return (id, start.OwnerXid!);
     }
 
     public static async Task RecoveryReturnsOnlyPendingWorkflowsOfItsScopeToTheirQueues(SystemDatabase db)
@@ -280,8 +318,8 @@ file static class DbosExecutorTests
         var userQueue = Unique("user-q");
 
         var direct = await SeedPendingAsync(db, executorId, version);
-        var queued = await runner.ClaimedOnQueueAsync(db, userQueue, 1);
-        var cancelled = await runner.ClaimedOnQueueAsync(db, Unique("cancelled-q"), 2);
+        var (queued, _) = await runner.ClaimedOnQueueAsync(db, userQueue, 1);
+        var (cancelled, _) = await runner.ClaimedOnQueueAsync(db, Unique("cancelled-q"), 2);
         await db.CancelWorkflowsAsync([cancelled]);
         var otherVersion = await SeedPendingAsync(db, executorId, Unique("v-other"));
         var otherExecutor = await SeedPendingAsync(db, Unique("alive"), version);
@@ -331,10 +369,12 @@ file static class DbosExecutorTests
         Assert.Single(recovered.SelectMany(ids => ids), r => r == id);
 
         var internalQueue = new Queue(Constants.DbosInternalQueue);
+        string[] tokens = [Guid.NewGuid().ToString(), Guid.NewGuid().ToString()];
         var claims = await Task.WhenAll(
-            db.GetAndStartQueuedWorkflowsAsync(internalQueue, executorId, version, partitionKey: null),
-            db.GetAndStartQueuedWorkflowsAsync(internalQueue, executorId, version, partitionKey: null));
+            db.GetAndStartQueuedWorkflowsAsync(internalQueue, executorId, version, partitionKey: null, tokens[0], stale.Executor.RegisteredWorkflowNames),
+            db.GetAndStartQueuedWorkflowsAsync(internalQueue, executorId, version, partitionKey: null, tokens[1], owner.Executor.RegisteredWorkflowNames));
         Assert.Single(claims.SelectMany(ids => ids), c => c == id);
+        var token = claims[0].Contains(id) ? tokens[0] : tokens[1];
 
         // The stale execution goes on first and is refused at its next step, before the new owner runs.
         stale.Gate.Release.SetResult();
@@ -343,7 +383,7 @@ file static class DbosExecutorTests
         Assert.Single(await db.ListWorkflowStepsAsync(id, loadOutput: false, limit: null, offset: null));
         Assert.Equal(WorkflowState.Pending, (await StatusAsync(db, id)).Status);
 
-        await owner.Executor.ExecuteWorkflowByIdAsync(id, isRecoveryRequest: false, isDequeuedRequest: true, CancellationToken.None);
+        Assert.NotNull(await owner.Executor.ExecuteClaimedWorkflowAsync(id, token, CancellationToken.None));
         var result = await db.AwaitWorkflowResultAsync<int>(id, DbosJsonSerializer.Instance).WaitAsync(Patience);
 
         Assert.Equal(106, result); // 105 recorded by the stale execution, + 1 by the owner; never 205
@@ -364,10 +404,12 @@ file static class DbosExecutorTests
         await runner.Gate.Reached.Task.WaitAsync(Patience);
 
         Assert.Equal([id], await runner.Executor.RecoverPendingWorkflowsAsync([executorId], version, CancellationToken.None));
+        var token = Guid.NewGuid().ToString();
         Assert.Equal(
             [id],
-            await db.GetAndStartQueuedWorkflowsAsync(new Queue(Constants.DbosInternalQueue), executorId, version, partitionKey: null));
-        await runner.Executor.ExecuteWorkflowByIdAsync(id, isRecoveryRequest: false, isDequeuedRequest: true, CancellationToken.None);
+            await db.GetAndStartQueuedWorkflowsAsync(
+                new Queue(Constants.DbosInternalQueue), executorId, version, partitionKey: null, token, runner.Executor.RegisteredWorkflowNames));
+        Assert.NotNull(await runner.Executor.ExecuteClaimedWorkflowAsync(id, token, CancellationToken.None));
         runner.Gate.Release.SetResult();
 
         Assert.Equal(7, await db.AwaitWorkflowResultAsync<int>(id, DbosJsonSerializer.Instance).WaitAsync(Patience));
@@ -447,8 +489,14 @@ file static class DbosExecutorTests
         Assert.Null(untouched.Output);
         Assert.Null(untouched.Error);
 
-        Assert.Equal([id], await db.GetAndStartQueuedWorkflowsAsync(new Queue(Constants.DbosInternalQueue), executorId, version, partitionKey: null));
-        var owner = await db.InitWorkflowStatusAsync(row, maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: true);
+        var token = Guid.NewGuid().ToString();
+        Assert.Equal([id], await db.GetAndStartQueuedWorkflowsAsync(
+            new Queue(Constants.DbosInternalQueue), executorId, version, partitionKey: null, token,
+            [RegisteredWorkflow.FullyQualifiedName(nameof(GatedWorkflowHost.RunAsync), nameof(GatedWorkflowHost))]));
+        var owner = await db.StartClaimedWorkflowAsync(id, token, maxRetries: 100);
+        Assert.NotNull(owner);
+        Assert.True(owner.ShouldExecuteOnThisExecutor);
+        Assert.Equal(token, owner.OwnerXid); // the claim installed it
         Assert.NotEqual(lost, owner.OwnerXid);
         await db.RecordStepResultAsync(step, 0, owner.OwnerXid);
         await db.RecordStepResultAsync(step, 0, owner.OwnerXid); // a step recorded twice by its owner stays one result
@@ -462,17 +510,215 @@ file static class DbosExecutorTests
     {
         var runner = RecoveryRunner.Start(db, Unique("exec"), Unique("v"), offset: 1);
         runner.Gate.Release.SetResult();
-        var id = await runner.ClaimedOnQueueAsync(db, Unique("q"), 5);
+        var (id, token) = await runner.ClaimedOnQueueAsync(db, Unique("q"), 5);
         await db.CancelWorkflowsAsync([id]);
 
-        // The dequeue start as the queue service makes it. Its handle shows whether a body ran: a body would end with
-        // the step's DbosWorkflowCancelledException (and write its error over the cancellation) before the handle ends.
+        // The start as the queue service makes it, under the claim's token. It returns the handle of a body it started.
+        Assert.Null(await runner.Executor.ExecuteClaimedWorkflowAsync(id, token, CancellationToken.None));
+
+        // The public dequeue start, which installs its own token, runs no cancelled row either. Its handle shows whether
+        // a body ran: a body would end with the step's DbosWorkflowCancelledException before the handle ends.
         var handle = await runner.Executor.StartWorkflowAsync<int>(
             runner.Workflow, args: [5], options: new StartWorkflowOptions { WorkflowId = id }, isDequeuedRequest: true);
         await Assert.ThrowsAsync<DbosAwaitedWorkflowCancelledException>(() => handle.GetResultAsync().WaitAsync(Patience));
 
         Assert.Equal(0, runner.Steps.InvocationCount);
         Assert.Equal(WorkflowState.Cancelled, (await StatusAsync(db, id)).Status);
+    }
+
+    // A claims a workflow and pauses before it starts it. B, a process with the same executor ID, recovers it, claims it
+    // again and starts it. A resumes: its claim's token is no longer the row's, so it starts nothing. One body runs.
+    public static async Task AClaimPausedPastARecoveryAndANewClaimStartsNothing(SystemDatabase db)
+    {
+        var executorId = Unique("paused");
+        var version = Unique("v");
+        var a = RecoveryRunner.Start(db, executorId, version, offset: 100);
+        var b = RecoveryRunner.Start(db, executorId, version, offset: 1);
+        var queue = new Queue(Unique("q"));
+        var handle = await a.Executor.StartWorkflowAsync<int>(a.Workflow, args: [5], options: new StartWorkflowOptions { QueueName = queue.Name });
+        var id = handle.WorkflowId;
+
+        var tokenA = Guid.NewGuid().ToString();
+        Assert.Equal([id], await db.GetAndStartQueuedWorkflowsAsync(
+            queue, executorId, version, partitionKey: null, tokenA, a.Executor.RegisteredWorkflowNames));
+        // A pauses here.
+
+        Assert.Equal([id], await b.Executor.RecoverPendingWorkflowsAsync([executorId], version, CancellationToken.None));
+        var tokenB = Guid.NewGuid().ToString();
+        Assert.Equal([id], await db.GetAndStartQueuedWorkflowsAsync(
+            queue, executorId, version, partitionKey: null, tokenB, b.Executor.RegisteredWorkflowNames));
+        var run = await b.Executor.ExecuteClaimedWorkflowAsync(id, tokenB, CancellationToken.None);
+        Assert.NotNull(run);
+        await b.Gate.Reached.Task.WaitAsync(Patience);
+
+        // A resumes.
+        Assert.Null(await a.Executor.ExecuteClaimedWorkflowAsync(id, tokenA, CancellationToken.None));
+
+        b.Gate.Release.SetResult();
+        Assert.Equal(7, Assert.IsType<int>(await run.GetResultAsync().WaitAsync(Patience)));
+        Assert.Equal(0, a.Steps.InvocationCount);
+        Assert.False(a.Gate.Reached.Task.IsCompleted);
+        Assert.Equal(2, b.Steps.InvocationCount);
+        var status = await StatusAsync(db, id);
+        Assert.Equal(WorkflowState.Success, status.Status);
+        Assert.Equal(2, status.RecoveryAttempts); // one per claim
+
+        // A claim is good for one start while its row is PENDING: once the workflow finished, its token starts nothing.
+        Assert.Null(await b.Executor.ExecuteClaimedWorkflowAsync(id, tokenB, CancellationToken.None));
+        Assert.Equal(2, b.Steps.InvocationCount);
+    }
+
+    // A cancel revokes the ownership of the execution that runs the workflow: the step it finishes after the cancel is
+    // refused, its outcome too, and the cancellation stands.
+    public static async Task ACancelledLiveBodyRecordsNothingMore(SystemDatabase db)
+    {
+        var steps = new GatedStepService();
+        var executor = new DbosExecutor(db, DbosJsonSerializer.Instance, executorId: Unique("exec"), appVersion: Unique("v"));
+        var proxy = DbosProxyFactory.CreateProxy<ITestStepService>(steps, null, executor.CreateInvocationHandler());
+        var workflow = WorkflowHostHelper.BuildWorkflow(proxy);
+        executor.RegisterWorkflow(workflow);
+
+        var handle = await executor.StartWorkflowAsync<int>(workflow, args: [5]);
+        await steps.Gate.Reached.Task.WaitAsync(Patience); // inside its step, admitted before the cancel
+        await db.CancelWorkflowsAsync([handle.WorkflowId]);
+        steps.Gate.Release.SetResult();
+
+        await Assert.ThrowsAsync<DbosWorkflowOwnershipLostException>(() => handle.GetResultAsync().WaitAsync(Patience));
+        var status = await StatusAsync(db, handle.WorkflowId);
+        Assert.Equal(WorkflowState.Cancelled, status.Status);
+        Assert.Null(status.Output);
+        Assert.Null(status.Error);
+        Assert.Empty(await db.ListWorkflowStepsAsync(handle.WorkflowId, loadOutput: false, limit: null, offset: null));
+    }
+
+    // A write under an owner token needs the row PENDING under that token. A cancel clears the token, so a resume to
+    // PENDING does not give it back; and once the owner recorded the outcome, the token records nothing more.
+    public static async Task FencedWritesNeedThePendingRowAndItsToken(SystemDatabase db)
+    {
+        var executorId = Unique("exec");
+        var version = Unique("v");
+        var step = (string id) => new StepResult(id, 1, "AddOneAsync", Output: "2", Serialization: DbosJsonSerializer.Instance.Name);
+
+        var (resumed, revoked) = await SeedOwnedAsync(db, executorId, version);
+        await db.CancelWorkflowsAsync([resumed]);
+        await db.ResumeWorkflowsAsync([resumed], queueName: null);
+        Assert.Equal(WorkflowState.Pending, (await StatusAsync(db, resumed)).Status);
+        await Assert.ThrowsAsync<DbosWorkflowOwnershipLostException>(() => db.RecordStepResultAsync(step(resumed), 0, revoked));
+        await Assert.ThrowsAsync<DbosWorkflowOwnershipLostException>(() => db.RecordWorkflowOutputAsync(resumed, "2", revoked));
+        await Assert.ThrowsAsync<DbosWorkflowOwnershipLostException>(() => db.RecordWorkflowErrorAsync(resumed, "boom", revoked));
+        Assert.False(await db.CancelOwnedWorkflowAsync(resumed, revoked));
+        var untouched = await StatusAsync(db, resumed);
+        Assert.Equal(WorkflowState.Pending, untouched.Status);
+        Assert.Null(untouched.Output);
+        Assert.Null(untouched.Error);
+        Assert.Empty(await db.ListWorkflowStepsAsync(resumed, loadOutput: false, limit: null, offset: null));
+
+        var (finished, owner) = await SeedOwnedAsync(db, executorId, version);
+        await db.RecordWorkflowOutputAsync(finished, "2", owner);
+        await Assert.ThrowsAsync<DbosWorkflowOwnershipLostException>(() => db.RecordStepResultAsync(step(finished), 0, owner));
+        await Assert.ThrowsAsync<DbosWorkflowOwnershipLostException>(() => db.RecordWorkflowErrorAsync(finished, "boom", owner));
+        Assert.False(await db.CancelOwnedWorkflowAsync(finished, owner));
+        var done = await StatusAsync(db, finished);
+        Assert.Equal(WorkflowState.Success, done.Status);
+        Assert.Null(done.Error);
+        Assert.Empty(await db.ListWorkflowStepsAsync(finished, loadOutput: false, limit: null, offset: null));
+    }
+
+    // Inputs that do not decode are a data error: the claimed workflow fails with its cause (here a csharp_stj value
+    // with no type name), under the claim's token. A cancellation since the claim stands: its dispatch error is refused.
+    public static async Task AClaimedWorkflowWhoseInputsDoNotDecodeFailsWithItsCause(SystemDatabase db)
+    {
+        var runner = RecoveryRunner.Start(db, Unique("exec"), Unique("v"), offset: 1);
+        var queue = new Queue(Unique("q"));
+        var bad = await runner.EnqueuedRowAsync(db, queue.Name, "{}", DbosJsonSerializer.SerializerName);
+        var cancelled = await runner.EnqueuedRowAsync(db, queue.Name, "{}", DbosJsonSerializer.SerializerName);
+        var token = Guid.NewGuid().ToString();
+        var claimed = await db.GetAndStartQueuedWorkflowsAsync(
+            queue, runner.Executor.ExecutorId, runner.Executor.LatestApplicationVersion, partitionKey: null, token,
+            runner.Executor.RegisteredWorkflowNames);
+        Assert.Equal(new[] { bad, cancelled }.Order(), claimed.Order());
+        await db.CancelWorkflowsAsync([cancelled]);
+
+        Assert.Null(await runner.Executor.ExecuteClaimedWorkflowAsync(bad, token, CancellationToken.None));
+        var failed = await StatusAsync(db, bad);
+        Assert.Equal(WorkflowState.Error, failed.Status);
+        Assert.Contains(nameof(DbosWorkflowInputsException), failed.Error!.SerializedError);
+        Assert.Contains(nameof(ArgumentNullException), failed.Error.SerializedError); // the cause, kept
+
+        await Assert.ThrowsAsync<DbosWorkflowOwnershipLostException>(
+            () => runner.Executor.ExecuteClaimedWorkflowAsync(cancelled, token, CancellationToken.None));
+        var stands = await StatusAsync(db, cancelled);
+        Assert.Equal(WorkflowState.Cancelled, stands.Status);
+        Assert.Null(stands.Error);
+        Assert.Equal(0, runner.Steps.InvocationCount);
+    }
+
+    // A launch with no AppVersion returns its workflows of every version to their queues. Its claims take only what it
+    // has registered: a row of a workflow it does not have stays ENQUEUED for an executor that has it, and never fails
+    // here.
+    public static async Task AVersionlessExecutorLeavesARowItCannotRunEnqueued(SystemDatabase db)
+    {
+        var executorId = Unique("versionless");
+        var runner = RecoveryRunner.Start(db, executorId, appVersion: null, offset: 1);
+        runner.Gate.Release.SetResult();
+        var foreign = await SeedPendingAsync(db, executorId, appVersion: null, workflowName: "NotRegisteredHere");
+        var own = await SeedPendingAsync(db, executorId, appVersion: null);
+
+        var recovered = await runner.Executor.RecoverPendingWorkflowsAsync([executorId], appVersion: null, CancellationToken.None);
+        Assert.Equal(new[] { foreign, own }.Order(), recovered.Order());
+
+        var token = Guid.NewGuid().ToString();
+        var claimed = await db.GetAndStartQueuedWorkflowsAsync(
+            new Queue(Constants.DbosInternalQueue), executorId, appVersion: null, partitionKey: null, token,
+            runner.Executor.RegisteredWorkflowNames);
+        Assert.Contains(own, claimed);
+        Assert.DoesNotContain(foreign, claimed);
+        Assert.NotNull(await runner.Executor.ExecuteClaimedWorkflowAsync(own, token, CancellationToken.None));
+        Assert.Equal(7, await db.AwaitWorkflowResultAsync<int>(own, DbosJsonSerializer.Instance).WaitAsync(Patience));
+
+        var waiting = await StatusAsync(db, foreign);
+        Assert.Equal(WorkflowState.Enqueued, waiting.Status);
+        Assert.Equal(1, waiting.RecoveryAttempts);
+        Assert.Null(waiting.Error);
+
+        // The Postgres tests share one schema: the row waits on the shared internal queue, with no version, for an
+        // executor that has its workflow. No other test has one; it leaves the queue now all the same.
+        await db.CancelWorkflowsAsync([foreign]);
+    }
+
+    // A portable row (written by another runtime) run by a csharp_stj executor: its recorded portable checkpoint is read
+    // with the portable serializer, and its new step result and its output are written in the row's portable format,
+    // not as csharp_stj envelopes under a portable tag.
+    public static async Task APortableRowKeepsItsSerializationWhenACsharpStjExecutorRunsIt(SystemDatabase db)
+    {
+        var runner = RecoveryRunner.Start(db, Unique("exec"), Unique("v"), offset: 1); // a csharp_stj executor
+        runner.Gate.Release.SetResult();
+        var portable = DbosPortableSerializer.Instance;
+        var queue = new Queue(Unique("q"));
+        var id = await runner.EnqueuedRowAsync(db, queue.Name, portable.Serialize(new object?[] { 5 }), portable.Name);
+        // The other runtime ran the first step before it stopped: 5 + 100, an offset this executor's steps never add.
+        await db.RecordStepResultAsync(
+            new StepResult(id, 0, nameof(ITestStepService.AddOneAsync), Output: portable.Serialize(105), Serialization: portable.Name),
+            0, ownerXid: null);
+
+        var token = Guid.NewGuid().ToString();
+        Assert.Equal([id], await db.GetAndStartQueuedWorkflowsAsync(
+            queue, runner.Executor.ExecutorId, runner.Executor.LatestApplicationVersion, partitionKey: null, token,
+            runner.Executor.RegisteredWorkflowNames));
+        var run = await runner.Executor.ExecuteClaimedWorkflowAsync(id, token, CancellationToken.None);
+        Assert.NotNull(run);
+        Assert.Equal(106, Assert.IsType<int>(await run.GetResultAsync().WaitAsync(Patience)));
+        Assert.Equal(1, runner.Steps.InvocationCount); // the second step only: the first one was replayed
+
+        var status = await StatusAsync(db, id);
+        Assert.Equal(WorkflowState.Success, status.Status);
+        Assert.Equal(portable.Name, status.Serialization);
+        Assert.Equal(portable.Serialize(106), status.Output as string);
+        var recorded = await db.ListWorkflowStepsAsync(id, loadOutput: true, limit: null, offset: null);
+        Assert.Equal(2, recorded.Count);
+        Assert.All(recorded, s => Assert.Equal(portable.Name, s.Serialization));
+        Assert.Equal(portable.Serialize(106), recorded[1].Output as string);
+        Assert.Equal(106, await db.AwaitWorkflowResultAsync<int>(id, DbosJsonSerializer.Instance).WaitAsync(Patience));
     }
 
     // The recovery and dequeue flags reach the dialect's init: each such start counts one attempt; a plain start of an
@@ -675,6 +921,48 @@ public sealed class PostgresDbosExecutorTests : IClassFixture<PostgresFixture>, 
         await using var db = OpenDb();
         await DbosExecutorTests.AStaleExecutionCannotRecordItsOutput(db);
     }
+
+    [Fact]
+    public async Task AClaimPausedPastARecoveryAndANewClaimStartsNothing()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.AClaimPausedPastARecoveryAndANewClaimStartsNothing(db);
+    }
+
+    [Fact]
+    public async Task ACancelledLiveBodyRecordsNothingMore()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.ACancelledLiveBodyRecordsNothingMore(db);
+    }
+
+    [Fact]
+    public async Task FencedWritesNeedThePendingRowAndItsToken()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.FencedWritesNeedThePendingRowAndItsToken(db);
+    }
+
+    [Fact]
+    public async Task AClaimedWorkflowWhoseInputsDoNotDecodeFailsWithItsCause()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.AClaimedWorkflowWhoseInputsDoNotDecodeFailsWithItsCause(db);
+    }
+
+    [Fact]
+    public async Task AVersionlessExecutorLeavesARowItCannotRunEnqueued()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.AVersionlessExecutorLeavesARowItCannotRunEnqueued(db);
+    }
+
+    [Fact]
+    public async Task APortableRowKeepsItsSerializationWhenACsharpStjExecutorRunsIt()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.APortableRowKeepsItsSerializationWhenACsharpStjExecutorRunsIt(db);
+    }
 }
 
 // ── SQLite ────────────────────────────────────────────────────────────────────
@@ -779,6 +1067,48 @@ public sealed class SqliteDbosExecutorTests : IAsyncLifetime, IDisposable
     {
         await using var db = OpenDb();
         await DbosExecutorTests.AStaleExecutionCannotRecordItsOutput(db);
+    }
+
+    [Fact]
+    public async Task AClaimPausedPastARecoveryAndANewClaimStartsNothing()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.AClaimPausedPastARecoveryAndANewClaimStartsNothing(db);
+    }
+
+    [Fact]
+    public async Task ACancelledLiveBodyRecordsNothingMore()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.ACancelledLiveBodyRecordsNothingMore(db);
+    }
+
+    [Fact]
+    public async Task FencedWritesNeedThePendingRowAndItsToken()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.FencedWritesNeedThePendingRowAndItsToken(db);
+    }
+
+    [Fact]
+    public async Task AClaimedWorkflowWhoseInputsDoNotDecodeFailsWithItsCause()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.AClaimedWorkflowWhoseInputsDoNotDecodeFailsWithItsCause(db);
+    }
+
+    [Fact]
+    public async Task AVersionlessExecutorLeavesARowItCannotRunEnqueued()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.AVersionlessExecutorLeavesARowItCannotRunEnqueued(db);
+    }
+
+    [Fact]
+    public async Task APortableRowKeepsItsSerializationWhenACsharpStjExecutorRunsIt()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.APortableRowKeepsItsSerializationWhenACsharpStjExecutorRunsIt(db);
     }
 }
 

@@ -24,31 +24,32 @@ public static class ArgumentCoercion
         var coerced = new object?[args.Length];
         for (int i = 0; i < args.Length; i++)
         {
-            if (args[i] is not { } arg)
-            {
-                coerced[i] = null;
-                continue;
-            }
             var targetType = parameters[i].ParameterType;
-            if (targetType.IsInstanceOfType(arg))
-            {
-                coerced[i] = arg;
-                continue;
-            }
-
             try
             {
-                var json = JsonSerializer.Serialize(arg, Options);
-                coerced[i] = JsonSerializer.Deserialize(json, targetType, Options);
+                coerced[i] = CoerceValue(args[i], targetType);
             }
             catch (Exception ex)
             {
                 throw new ArgumentException(
-                    $"Cannot convert argument {i} from '{arg.GetType().Name}' to '{targetType.Name}' for method '{method.Name}': {ex.Message}",
+                    $"Cannot convert argument {i} from '{args[i]!.GetType().Name}' to '{targetType.Name}' for method '{method.Name}': {ex.Message}",
                     ex);
             }
         }
 
         return coerced;
+    }
+
+    /// <summary>
+    /// <paramref name="value" /> as a <paramref name="targetType" />: as it is when it already is one (or is null),
+    /// else through the same JSON round-trip. A portable value decodes to a <see cref="JsonElement" />, for one, and
+    /// becomes the declared type here. Throws what the round-trip throws when the value does not fit.
+    /// </summary>
+    internal static object? CoerceValue(object? value, Type targetType)
+    {
+        if (value is null || targetType.IsInstanceOfType(value))
+            return value;
+        var json = JsonSerializer.Serialize(value, Options);
+        return JsonSerializer.Deserialize(json, targetType, Options);
     }
 }

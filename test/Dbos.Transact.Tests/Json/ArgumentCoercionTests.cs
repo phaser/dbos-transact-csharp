@@ -63,5 +63,31 @@ public sealed class ArgumentCoercionTests
         Assert.Empty(result);
     }
 
+    [Fact]
+    public void CoerceValue_AnInstanceOrNull_PassesThrough()
+    {
+        var point = new CoercionTestPoint(1, 2);
+
+        Assert.Same(point, ArgumentCoercion.CoerceValue(point, typeof(CoercionTestPoint)));
+        Assert.Null(ArgumentCoercion.CoerceValue(null, typeof(int)));
+    }
+
+    [Fact]
+    public void CoerceValue_AJsonElement_BecomesTheTargetType()
+    {
+        // A step result or workflow output read with the portable serializer decodes to a JsonElement.
+        var element = System.Text.Json.JsonSerializer.Deserialize<object>("42")!;
+
+        Assert.Equal(42, ArgumentCoercion.CoerceValue(element, typeof(int)));
+    }
+
+    [Fact]
+    public void CoerceValue_AValueThatDoesNotFit_Throws()
+    {
+        var element = System.Text.Json.JsonSerializer.Deserialize<object>("\"not a number\"")!;
+
+        Assert.Throws<System.Text.Json.JsonException>(() => ArgumentCoercion.CoerceValue(element, typeof(int)));
+    }
+
     internal sealed record CoercionTestPoint(int X, int Y);
 }

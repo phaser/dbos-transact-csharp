@@ -235,3 +235,16 @@ Each entry follows this format:
   - **Recovery goes through the queue**: as Java's `recoverPendingWorkflows`, recovery re-enqueues `PENDING` rows in one statement and clears their owner token; the queue's `ENQUEUED → PENDING` claim admits one runner. The page's earlier claim "nothing auto-recovers locally" no longer holds: `LaunchAsync` recovers its own `ExecutorId` (not with a `ConductorKey`).
   - **Fencing**: step results, output and error are written only under the start's owner token. Streams, events, sends and child starts are not fenced (known limit, also in the README).
   - **Version claim**: the queue service claimed with a null version, which claims only version-less rows, so with an `AppVersion` set no queued or recovered workflow ran. It now claims with the executor's version, as Java.
+
+### 2026-12-10 — Port Decision Capture (review round 2)
+
+- **Source/Trigger**: Launch-recovery fix, review round 2 (manager's rulings 1-7).
+- **Pages created**: —
+- **Pages updated**: `concepts/workflow-recovery.md` (fencing, attempts, pitfalls, sources), `concepts/queue-dequeue-flow.md` (phase 2, key parameters, missing-registration pitfall, sources)
+- **Notes**:
+  - **Claim token**: the queue's claim installs the owner token and counts the attempt in the statement that takes the row, guarded by `ENQUEUED`, as Java's `startQueuedWorkflows`; the start runs only while the row is `PENDING` under that token, and dead-letters under it. A claimer that paused past a recovery and a new claim starts nothing.
+  - **Cancel revokes**: a cancel clears `owner_xid`; a fenced write needs the row `PENDING` under the token. Every dispatch-originated write is fenced (data errors, deadline cancel, dead letter).
+  - **Registration filter** (port addition, Java has none): a queue service claims only workflows its executor registered. An unregistered row stays `ENQUEUED`, takes no concurrency slot, and is never marked `ERROR` (round 1 did; reverted). Undecodable inputs stay data errors (`ERROR` with cause).
+  - **Serializers**: checkpoints are read with the serialization recorded beside them (and converted to the step's result type); step results and the outcome are written with the row's serializer.
+  - **Lifecycle listener that throws**: fails the launch, which tells the listeners already notified `DbosShutDown`, stops what it started and can be retried (Java leaves services running).
+  - **Provider API changed**: release v0.2.0; the README lists the changed DAO members.

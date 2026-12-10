@@ -105,12 +105,10 @@ public sealed class DbosExecutor : IAsyncDisposable
     }
 
     /// <summary>
-    /// Records <paramref name="error"/> as the outcome of a claimed workflow that cannot start on this executor: its
-    /// function is not registered here, or its inputs cannot be read. It fails alone, with its cause recorded, instead
-    /// of staying PENDING unseen.
+    /// The fully qualified names (<c>name/class/instance</c>) of the workflows registered here: the queue service
+    /// claims only these.
     /// </summary>
-    internal Task RecordDispatchFailureAsync(string workflowId, Exception error, CancellationToken ct) =>
-        _db.RecordWorkflowErrorAsync(workflowId, _serializer.SerializeException(error), ct);
+    internal IReadOnlyCollection<string> RegisteredWorkflowNames => _workflowMap.Keys.ToArray();
 
     /// <summary>Reads the durable external-state value for the given (service, workflow, key).</summary>
     public Task<ExternalState?> GetExternalStateAsync(string service, string workflowName, string key, CancellationToken ct = default) =>
@@ -203,11 +201,86 @@ public sealed class DbosExecutor : IAsyncDisposable
         if (!initResult.ShouldExecuteOnThisExecutor || initResult.Status != WorkflowState.Pending)
             return new WorkflowHandleDbPoll<T>(_db, _serializer, workflowId);
 
-        // Already past deadline — cancel immediately
+        return await RunAdmittedWorkflowAsync<T>(workflow, args, workflowId, parent, timeout, opts.Deadline, initResult)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Starts a workflow that this executor's queue service claimed with <paramref name="claimToken" />, as Java's
+    /// <c>executeWorkflowById(workflowId, ownerXid)</c>. It runs only while its row is PENDING under that token: a
+    /// claim that another executor took over since (after a recovery), or that was cancelled, starts nothing. The
+    /// claim counted the attempt; a workflow past its attempts is dead-lettered under the token. Inputs that cannot
+    /// be read are a data error: the workflow fails with its cause, under the token, and the others go on. Returns the
+    /// handle of the execution it started, or null when it started none.
+    /// </summary>
+    /// <exception cref="DbosWorkflowOwnershipLostException">The claim no longer holds when its data error is recorded.</exception>
+    /// <exception cref="DbosMaxRecoveryAttemptsExceededException">The workflow was dead-lettered.</exception>
+    internal async Task<WorkflowHandle<object?>?> ExecuteClaimedWorkflowAsync(string workflowId, string claimToken, CancellationToken ct)
+    {
+        var status = await _db.GetWorkflowStatusAsync(workflowId, ct).ConfigureAwait(false);
+        if (status is null)
+            return null;
+
+        var fqName = RegisteredWorkflow.FullyQualifiedName(
+            status.WorkflowName ?? string.Empty,
+            status.ClassName ?? string.Empty,
+            status.InstanceName);
+
+        // The claim takes only workflows registered here, and a registration is never removed, so only a provider that
+        // ignores the claim's filter gets here. Never an ERROR: an executor that has the workflow can run it. The row
+        // stays PENDING under this executor, as Java leaves it, and the next recovery of this executor re-enqueues it.
+        if (!_workflowMap.TryGetValue(fqName, out var workflow))
+            throw new DbosWorkflowFunctionNotFoundException(workflowId, fqName);
+
+        object?[]? inputs;
+        try
+        {
+            if (DbosSerializers.Named(status.Serialization, _serializer) is null)
+                throw new DbosWorkflowInputsException(workflowId, status.Serialization, "this executor knows no serializer of that name");
+            var rawInputs = await _db.GetWorkflowInputsAsync(workflowId, ct).ConfigureAwait(false);
+            inputs = DecodeInputs(workflowId, workflow, rawInputs, status.Serialization);
+        }
+        catch (DbosWorkflowInputsException ex)
+        {
+            // Recorded with the row's serializer when this executor has it, else its own, as Java's
+            // persistWorkflowError. Only while the claim holds: a cancellation or a new claim since then stands.
+            var writer = DbosSerializers.Named(status.Serialization, _serializer) ?? _serializer;
+            await _db.RecordWorkflowErrorAsync(workflowId, writer.SerializeException(ex), claimToken, ct).ConfigureAwait(false);
+            return null;
+        }
+
+        var maxRetries = workflow.MaxRecoveryAttempts > 0
+            ? workflow.MaxRecoveryAttempts
+            : Constants.DefaultMaxRecoveryAttempts;
+        var initResult = await _db.StartClaimedWorkflowAsync(workflowId, claimToken, maxRetries, ct).ConfigureAwait(false);
+        if (initResult is null || !initResult.ShouldExecuteOnThisExecutor)
+            return null;
+
+        return await RunAdmittedWorkflowAsync<object?>(
+            workflow, inputs, workflowId, parent: null, timeout: null, deadline: null, initResult).ConfigureAwait(false);
+    }
+
+    // Runs the body of a workflow whose start the database admitted under initResult.OwnerXid. Its steps, output and
+    // error are written with the row's serializer, the one its inputs and earlier checkpoints were written with.
+    private async Task<WorkflowHandle<T>> RunAdmittedWorkflowAsync<T>(
+        RegisteredWorkflow workflow,
+        object?[]? args,
+        string workflowId,
+        WorkflowInfo? parent,
+        TimeSpan? timeout,
+        DateTimeOffset? deadline,
+        WorkflowInitResult initResult)
+    {
+        var rowSerializer = DbosSerializers.Named(initResult.Serialization, _serializer) ?? _serializer;
+
+        // Already past deadline — cancel immediately, only while this start still owns the workflow.
         if (initResult.DeadlineEpochMs.HasValue
             && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > initResult.DeadlineEpochMs.Value)
         {
-            await _db.CancelWorkflowsAsync([workflowId], CancellationToken.None).ConfigureAwait(false);
+            if (initResult.OwnerXid is not null)
+                await _db.CancelOwnedWorkflowAsync(workflowId, initResult.OwnerXid, CancellationToken.None).ConfigureAwait(false);
+            else
+                await _db.CancelWorkflowsAsync([workflowId], CancellationToken.None).ConfigureAwait(false);
             return new WorkflowHandleDbPoll<T>(_db, _serializer, workflowId);
         }
 
@@ -221,14 +294,15 @@ public sealed class DbosExecutor : IAsyncDisposable
             try
             {
                 DbosContextHolder.Set(new DbosContext(
-                    workflowId, parent, timeout, opts.Deadline, workflow.SerializationStrategy)
+                    workflowId, parent, timeout, deadline, workflow.SerializationStrategy)
                 {
                     OwnerXid = initResult.OwnerXid,
+                    RowSerializer = rowSerializer,
                 });
 
                 T output = await InvokeWorkflowAsync<T>(workflow, args).ConfigureAwait(false);
 
-                var serializedOutput = _serializer.Serialize(output);
+                var serializedOutput = rowSerializer.Serialize(output);
                 await _db.RecordWorkflowOutputAsync(workflowId, serializedOutput, initResult.OwnerXid).ConfigureAwait(false);
 
                 tcs.SetResult(output);
@@ -237,7 +311,7 @@ public sealed class DbosExecutor : IAsyncDisposable
             {
                 try
                 {
-                    var serializedError = _serializer.SerializeException(ex);
+                    var serializedError = rowSerializer.SerializeException(ex);
                     await _db.RecordWorkflowErrorAsync(workflowId, serializedError, initResult.OwnerXid).ConfigureAwait(false);
                 }
                 catch
@@ -303,15 +377,17 @@ public sealed class DbosExecutor : IAsyncDisposable
         if (rawInputs is null)
             return null;
 
-        var serializer = SerializerNamed(serialization)
+        var serializer = DbosSerializers.Named(serialization, _serializer)
             ?? throw new DbosWorkflowInputsException(workflowId, serialization, "this executor knows no serializer of that name");
         object? decoded;
         try
         {
             decoded = serializer.Deserialize(rawInputs);
         }
-        catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException or InvalidCastException)
+        catch (Exception ex)
         {
+            // Whatever a serializer throws on these bytes (a csharp_stj value with no type name fails in
+            // Type.GetType(null), for one) is a fault of the recorded data, not of this executor.
             throw new DbosWorkflowInputsException(workflowId, serialization, "they do not decode", ex);
         }
 
@@ -352,12 +428,6 @@ public sealed class DbosExecutor : IAsyncDisposable
             throw new DbosWorkflowInputsException(workflowId, serialization, "their positionalArgs is not an array");
         return Elements(positional);
     }
-
-    private IDbosSerializer? SerializerNamed(string? serialization) =>
-        serialization is null || serialization == _serializer.Name ? _serializer
-        : serialization == DbosPortableSerializer.SerializerName ? DbosPortableSerializer.Instance
-        : serialization == DbosJsonSerializer.SerializerName ? DbosJsonSerializer.Instance
-        : null;
 
     /// <summary>
     /// Creates an invocation handler suitable for use with <see cref="DbosProxyFactory"/>.
@@ -402,15 +472,27 @@ public sealed class DbosExecutor : IAsyncDisposable
         var prev = await _db.CheckStepExecutionAsync(workflowId, functionId, functionName, ct)
             .ConfigureAwait(false);
 
-        if (prev.Error is not null)
+        // A checkpoint is read with the serializer that wrote it, recorded beside it.
+        if (prev.Error is not null || prev.Output is not null)
         {
-            var ex = _serializer.DeserializeException(prev.Error)
-                ?? new InvalidOperationException($"Step '{functionName}' (id={functionId}) previously failed.");
-            throw ex;
+            var reader = DbosSerializers.Named(prev.Serialization, _serializer)
+                ?? throw new InvalidOperationException(
+                    $"Step '{functionName}' (id={functionId}) of workflow {workflowId} was recorded with serialization '{prev.Serialization}', which this executor does not know.");
+
+            if (prev.Error is not null)
+            {
+                var ex = reader.DeserializeException(prev.Error)
+                    ?? new InvalidOperationException($"Step '{functionName}' (id={functionId}) previously failed.");
+                throw ex;
+            }
+
+            // The step's declared result type: a portable checkpoint decodes to a JsonElement.
+            var recorded = reader.Deserialize(prev.Output);
+            return StepResultType(method) is { } resultType ? ArgumentCoercion.CoerceValue(recorded, resultType) : recorded;
         }
 
-        if (prev.Output is not null)
-            return _serializer.Deserialize(prev.Output);
+        // New results are written with the workflow row's serializer.
+        var writer = ctx.RowSerializer ?? _serializer;
 
         // New step — execute with retry
         var maxAttempts = stepAttr.RetriesAllowed ? stepAttr.MaxAttempts : 1;
@@ -427,9 +509,9 @@ public sealed class DbosExecutor : IAsyncDisposable
                 object? output = await UnwrapTaskAsync(rawOutput).ConfigureAwait(false);
                 ctx.ResetStepFunctionId();
 
-                var serializedOutput = _serializer.Serialize(output);
+                var serializedOutput = writer.Serialize(output);
                 var stepResult = new StepResult(workflowId, functionId, functionName,
-                    Output: serializedOutput, Serialization: _serializer.Name);
+                    Output: serializedOutput, Serialization: writer.Name);
                 await _db.RecordStepResultAsync(stepResult, startTime, ctx.OwnerXid, ct).ConfigureAwait(false);
 
                 return output;
@@ -460,15 +542,28 @@ public sealed class DbosExecutor : IAsyncDisposable
         }
 
         // All attempts exhausted — record and rethrow
-        var serializedError = _serializer.SerializeException(lastException!);
+        var serializedError = writer.SerializeException(lastException!);
         var errorResult = new StepResult(workflowId, functionId, functionName,
-            Error: serializedError, Serialization: _serializer.Name);
+            Error: serializedError, Serialization: writer.Name);
         await _db.RecordStepResultAsync(errorResult, startTime, ctx.OwnerXid, ct).ConfigureAwait(false);
 
         throw lastException!;
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    // What a step method gives its caller: T of Task<T> or ValueTask<T>, the return type of a synchronous step, or null
+    // for a step that gives nothing.
+    private static Type? StepResultType(MethodInfo method)
+    {
+        var returnType = method.ReturnType;
+        if (returnType == typeof(void) || returnType == typeof(Task) || returnType == typeof(ValueTask))
+            return null;
+        if (returnType.IsGenericType
+            && (returnType.GetGenericTypeDefinition() == typeof(Task<>) || returnType.GetGenericTypeDefinition() == typeof(ValueTask<>)))
+            return returnType.GetGenericArguments()[0];
+        return returnType;
+    }
 
     private static async Task<T> InvokeWorkflowAsync<T>(RegisteredWorkflow workflow, object?[]? args)
     {

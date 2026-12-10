@@ -129,14 +129,16 @@ public sealed class Dbos : IAsyncDisposable
     /// workflows this executor left <c>PENDING</c> when its previous process stopped to their queues (not with a
     /// Conductor key), starts the admin server, then the queue and scheduler services, and notifies lifecycle
     /// listeners. No workflow body runs before launch returns: a recovered workflow runs once the queue service
-    /// claims it, with the runtime already usable. A launch that fails stops what it had started and can be retried.
-    /// Idempotent — a second call is a no-op.
+    /// claims it, with the runtime already usable. A launch that fails, a lifecycle listener that throws included,
+    /// tells the listeners already notified that DBOS shuts down, stops what it had started, rethrows, and can be
+    /// retried. Idempotent — a second call is a no-op.
     /// </summary>
     public async Task LaunchAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_launched) return;
 
+        var notified = new List<IDbosLifecycleListener>();
         try
         {
             _serializer = _options.Serializer ?? DbosJsonSerializer.Instance;
@@ -176,23 +178,41 @@ public sealed class Dbos : IAsyncDisposable
             // Usable from here on: the workflow bodies the services below start may call this instance.
             _launched = true;
 
+            BeforeWorkersStart?.Invoke();
+
             _queueService = new QueueService(_executor, _systemDatabase);
             _queueService.Start(_queueRegistry.GetSnapshot(), _options.ListenQueues);
 
             _schedulerService = new SchedulerService(_executor, _systemDatabase, _options.SchedulerPollingInterval);
             _schedulerService.Start();
+
+            // A listener that throws fails the launch like any other step: what started is stopped, and the launch can
+            // be retried. The listeners told of this launch are told of its end first.
+            IDbosLifecycleListener[] snapshot;
+            lock (_gate) { snapshot = [.. _lifecycleListeners]; }
+            foreach (var l in snapshot)
+            {
+                l.DbosLaunched();
+                notified.Add(l);
+            }
         }
         catch
         {
+            foreach (var l in notified)
+            {
+                try { l.DbosShutDown(); } catch { /* best-effort, as at shutdown; the launch's own error is thrown */ }
+            }
             _launched = false;
             await StopServicesAsync().ConfigureAwait(false);
             throw;
         }
-
-        IDbosLifecycleListener[] snapshot;
-        lock (_gate) { snapshot = [.. _lifecycleListeners]; }
-        foreach (var l in snapshot) l.DbosLaunched();
     }
+
+    /// <summary>
+    /// Test seam: runs in <see cref="LaunchAsync" /> right before the queue and scheduler services start, the first
+    /// point where a workflow body may run. Shows what such a body finds (the instance launched, the admin server up).
+    /// </summary>
+    internal Action? BeforeWorkersStart { get; set; }
 
     /// <summary>Shuts DBOS down: stops services, disposes the executor and system database.</summary>
     public async Task ShutdownAsync()

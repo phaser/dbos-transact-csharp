@@ -75,6 +75,9 @@ public sealed class SystemDatabaseTests
         public override Task<WorkflowInitResult> InitWorkflowStatusAsync(WorkflowStatusInternal i, int m, bool r, bool d, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task RecordWorkflowOutputAsync(string w, string? o, string? x, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task RecordWorkflowErrorAsync(string w, string? e, string? x, CancellationToken ct = default) => throw new NotImplementedException();
+        public override Task<WorkflowClaim?> GetWorkflowClaimAsync(string w, CancellationToken ct = default) => throw new NotImplementedException();
+        public override Task<bool> DeadLetterOwnedWorkflowAsync(string w, string x, CancellationToken ct = default) => throw new NotImplementedException();
+        public override Task<bool> CancelOwnedWorkflowAsync(string w, string x, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task<string?> GetWorkflowSerializationAsync(string w, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task<string?> GetWorkflowInputsAsync(string w, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task<IReadOnlyList<WorkflowStatus>> ListWorkflowsAsync(ListWorkflowsInput i, CancellationToken ct = default) => throw new NotImplementedException();
@@ -113,6 +116,9 @@ public sealed class SystemDatabaseTests
         public override Task<WorkflowInitResult> InitWorkflowStatusAsync(WorkflowStatusInternal i, int m, bool r, bool d, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task RecordWorkflowOutputAsync(string w, string? o, string? x, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task RecordWorkflowErrorAsync(string w, string? e, string? x, CancellationToken ct = default) => throw new NotImplementedException();
+        public override Task<WorkflowClaim?> GetWorkflowClaimAsync(string w, CancellationToken ct = default) => throw new NotImplementedException();
+        public override Task<bool> DeadLetterOwnedWorkflowAsync(string w, string x, CancellationToken ct = default) => throw new NotImplementedException();
+        public override Task<bool> CancelOwnedWorkflowAsync(string w, string x, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task<string?> GetWorkflowSerializationAsync(string w, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task<string?> GetWorkflowInputsAsync(string w, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task<IReadOnlyList<WorkflowStatus>> ListWorkflowsAsync(ListWorkflowsInput i, CancellationToken ct = default) => throw new NotImplementedException();
@@ -165,7 +171,7 @@ public sealed class SystemDatabaseTests
     {
         public override Task<bool> ClearQueueAssignmentAsync(string w, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task<IReadOnlyList<string>> GetQueuePartitionsAsync(string q, CancellationToken ct = default) => throw new NotImplementedException();
-        public override Task<IReadOnlyList<string>> GetAndStartQueuedWorkflowsAsync(Queue q, string e, string? v, string? p, CancellationToken ct = default) => throw new NotImplementedException();
+        public override Task<IReadOnlyList<string>> GetAndStartQueuedWorkflowsAsync(Queue q, string e, string? v, string? p, string x, IReadOnlyCollection<string>? n, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task<IReadOnlyList<string>> ReenqueueForRecoveryAsync(IReadOnlyList<string> e, string? v, string q, CancellationToken ct = default) => throw new NotImplementedException();
     }
 

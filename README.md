@@ -111,8 +111,12 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
 - **Through a queue.** Launch runs no workflow itself. It returns each recovered workflow to its queue, or to the
   internal queue `_dbos_internal_queue` when the workflow was started directly, and the workflow runs when a queue
   service claims it, after launch returns. Every process polls the internal queue, also when `ListenQueues` names
-  other queues. A recovered workflow that cannot start on the executor that claims it (its function is not registered
-  there, or its inputs cannot be read) fails alone with that cause as its error.
+  other queues. The claim gives the workflow an owner token in the same statement, and only the execution that holds
+  that token starts it and records its progress.
+- **Only registered workflows are claimed.** A queue service claims only the workflows its process has registered
+  (by name, class and instance). Any other workflow stays `ENQUEUED`, takes no concurrency slot and waits for a
+  process that has it; it never fails for that. A claimed workflow whose inputs cannot be read (an unknown
+  serialization, values that do not decode or do not fit the parameters) fails alone with that cause as its error.
 - **The version rule.** Launch recovers only the workflows of its own `AppVersion`; with no `AppVersion` set, it
   recovers its workflows of every version. The admin server's `/dbos-workflow-recovery` and the Conductor recover
   every version. A queue service claims only workflows of its own version (or of none), so a workflow recovered for
@@ -121,12 +125,43 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   are gone and requests their recovery. `LaunchAsync` does not start a Conductor.
 - **What a checkpoint recovers.** A recovered workflow runs again from the start with the inputs recorded when it
   started. Each step whose result (output or error) was recorded returns that result without running again; a step
-  that was running when the process stopped runs again, so steps run at least once. Each recovered start counts an
-  attempt: past `MaxRecoveryAttempts` + 1 attempts (default 100) the workflow is marked
-  `MAX_RECOVERY_ATTEMPTS_EXCEEDED` and keeps its queue.
+  that was running when the process stopped runs again, so steps run at least once. Each claim counts an attempt:
+  past `MaxRecoveryAttempts` + 1 attempts (default 100) the workflow is marked `MAX_RECOVERY_ATTEMPTS_EXCEEDED` and
+  keeps its queue.
+- **Serialization.** A workflow keeps the serialization recorded with it. A process whose serializer differs (a
+  `csharp_stj` process running a `portable_json` workflow another runtime started) reads each checkpoint with the
+  serialization recorded beside it, and writes the new step results and the outcome in the workflow's serialization.
+- **Cancel.** Cancelling a workflow also takes its owner token away. An execution still running it records nothing
+  more: no step result, no output, no error. A write under a token needs the workflow `PENDING` under that token.
+- **Lifecycle listeners.** A listener that throws from `DbosLaunched` fails the launch: the listeners already told of
+  the launch are told `DbosShutDown`, what the launch started is stopped, `IsLaunched` stays false, the error is
+  rethrown, and `LaunchAsync` can be called again.
 - **Known limit.** Only step results and the workflow's output or error are fenced: an execution that has lost its
   workflow to a newer one cannot record them. Streams, events, messages it sends and child workflows it starts are not
   fenced yet, so a stale execution can still write those until its next step or its end.
+
+### Provider API changed (v0.2.0)
+
+The system-database provider API (the abstract DAO classes a database dialect implements) changed in this release.
+The two dialects in this repository implement the new members; a dialect outside it must add them:
+
+- `WorkflowDao.GetWorkflowClaimAsync(workflowId, ct)` (new), returning the new `WorkflowClaim` record.
+- `WorkflowDao.DeadLetterOwnedWorkflowAsync(workflowId, ownerXid, ct)` and
+  `WorkflowDao.CancelOwnedWorkflowAsync(workflowId, ownerXid, ct)` (new).
+- `WorkflowDao.RecordWorkflowOutputAsync` and `WorkflowDao.RecordWorkflowErrorAsync` take an `ownerXid`, and with one
+  must write only while the row is `PENDING` under it, else throw `DbosWorkflowOwnershipLostException`.
+- `WorkflowDao.CancelWorkflowsAsync` must clear the owner token (`owner_xid`) of the rows it cancels.
+- `WorkflowDao.InitWorkflowStatusAsync` (same signature) must install a new owner token for the execution it admits and
+  return it in the new `WorkflowInitResult.OwnerXid`.
+- `StepsDao.RecordStepResultTxnAsync` takes an `ownerXid`, with the same rule as the outcome writes.
+- `QueuesDao.GetAndStartQueuedWorkflowsAsync` takes an `ownerXid` and the registered workflow names: the claim
+  installs the token and counts the attempt in the statement that takes the row, guarded by `ENQUEUED`, and takes only
+  rows whose `name/class/instance` is in the names (all rows when they are null).
+- `QueuesDao.ReenqueueForRecoveryAsync(executorIds, appVersion, recoveryQueueName, ct)` (new).
+
+`SystemDatabase` changed with them: `GetAndStartQueuedWorkflowsAsync` takes the token and the names, and
+`StartClaimedWorkflowAsync`, `CancelOwnedWorkflowAsync`, `ReenqueueForRecoveryAsync` and the token-taking overloads of
+`RecordWorkflowOutputAsync`, `RecordWorkflowErrorAsync` and `RecordStepResultAsync` are new.
 
 ## Packages
 

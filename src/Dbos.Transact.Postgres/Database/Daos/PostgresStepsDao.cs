@@ -76,7 +76,7 @@ public sealed class PostgresStepsDao : StepsDao
         var sql = $"""
             WITH owner AS (
                 SELECT 1 FROM {_schemaPrefix}workflow_status
-                WHERE workflow_uuid = @WorkflowId AND owner_xid = @OwnerXid::text
+                WHERE workflow_uuid = @WorkflowId AND owner_xid = @OwnerXid::text AND status = 'PENDING'
                 FOR NO KEY UPDATE
             )
             INSERT INTO {_schemaPrefix}operation_outputs
@@ -101,11 +101,12 @@ public sealed class PostgresStepsDao : StepsDao
             OwnerXid = ownerXid,
         }, cancellationToken: ct));
 
-        // Nothing inserted: the step was already recorded, or this execution no longer owns the workflow.
+        // Nothing inserted: the step was already recorded, or this execution no longer owns the workflow (claimed again,
+        // cancelled or finished).
         if (inserted == 0 && ownerXid is not null)
         {
             var owner = await connection.QuerySingleOrDefaultAsync<string?>(new CommandDefinition(
-                $"SELECT owner_xid FROM {_schemaPrefix}workflow_status WHERE workflow_uuid = @WorkflowId",
+                $"SELECT owner_xid FROM {_schemaPrefix}workflow_status WHERE workflow_uuid = @WorkflowId AND status = 'PENDING'",
                 new { WorkflowId = result.WorkflowId }, cancellationToken: ct));
             if (owner != ownerXid)
                 throw new DbosWorkflowOwnershipLostException(result.WorkflowId);

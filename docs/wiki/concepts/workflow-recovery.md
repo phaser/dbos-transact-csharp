@@ -48,18 +48,23 @@ version, when one is given), sets them `ENQUEUED`, clears `started_at_epoch_ms` 
 (`_dbos_internal_queue` for a workflow that was started directly), and returns their IDs. A cancelled, failed or
 finished row does not match, so it is neither run nor overwritten.
 
-The executor runs nothing here. A recovered workflow runs when a queue service claims it (`ENQUEUED → PENDING`, one
-claimer wins) and starts it through `ExecuteWorkflowByIdAsync` — see [[concepts/queue-dequeue-flow]]. Every queue
+The executor runs nothing here. A recovered workflow runs when a queue service claims it (`ENQUEUED → PENDING` with
+the claim's owner token, one claimer wins) and starts it under that token through `ExecuteClaimedWorkflowAsync` — see
+[[concepts/queue-dequeue-flow]]. Every queue
 service polls `_dbos_internal_queue`, also when `ListenQueues` names other queues. The body runs again from the start;
 every step with a recorded result returns it without running again — the replay guarantee of
 [[concepts/durable-workflow]].
 
 ### Fencing: one execution records
 
-Each admitted start installs a fresh owner token (`owner_xid`) in `InitWorkflowStatusAsync` when the row is `PENDING`,
-and the run carries it (`DbosContext.OwnerXid`). Step results and the workflow's output and error are written only
-while the row still holds that token; otherwise `DbosWorkflowOwnershipLostException` is thrown and nothing is written.
-A stale execution (a process thought dead, or a second process with the same `ExecutorId`) therefore stops at its next
+Every admitted execution holds an owner token (`owner_xid`), and the run carries it (`DbosContext.OwnerXid`). A queued
+or recovered workflow gets it from the queue's claim, in the statement that takes the row (as Java's
+`startQueuedWorkflows`); the start that follows runs only while the row is `PENDING` under that token
+(`SystemDatabase.StartClaimedWorkflowAsync`), so a claimer that paused past a recovery and a new claim starts nothing.
+A direct start gets its token from `InitWorkflowStatusAsync`. Step results and the workflow's output and error are
+written only while the row is `PENDING` under that token; otherwise `DbosWorkflowOwnershipLostException` is thrown and
+nothing is written. A cancel clears the token, so a cancelled execution records nothing more, even after a resume. A
+stale execution (a process thought dead, or a second process with the same `ExecutorId`) therefore stops at its next
 checkpoint. In one process, executions in progress are keyed by (workflow ID, token), as Java's `ActiveExecution`, so a
 workflow recovered while its stale execution still runs there starts again.
 
@@ -74,8 +79,9 @@ workflow recovered while its stale execution still runs there starts again.
   claims only rows of its own version or of none, so no workflow runs on another version's code; a workflow recovered
   for another version waits, `ENQUEUED`, for an executor of that version.
 - **`MaxRecoveryAttempts`** — Set on `[Workflow(MaxRecoveryAttempts = N)]`. Defaults to
-  `Constants.DefaultMaxRecoveryAttempts` (100, matching Java). Each recovered or dequeued start counts an attempt; past
-  N + 1 attempts the workflow is dead-lettered as `MAX_RECOVERY_ATTEMPTS_EXCEEDED` and keeps its queue. (Using
+  `Constants.DefaultMaxRecoveryAttempts` (100, matching Java). Each claim (and each direct recovery start) counts an
+  attempt; past N + 1 attempts the workflow is dead-lettered as `MAX_RECOVERY_ATTEMPTS_EXCEEDED`, under the claim's
+  token, and keeps its queue. (Using
   `int.MaxValue` here overflows the DAO check — always use the constant or a reasonable integer.)
 
 ## When To Use
@@ -90,9 +96,16 @@ workflow recovered while its stale execution still runs there starts again.
 
 - **Random default `ExecutorId`.** Launch recovers by executor ID, so with the default a restarted process leaves its
   previous `PENDING` workflows alone until the admin endpoint or the Conductor recovers them.
-- **A row that cannot start.** When the claiming executor has no such workflow registered, or cannot read its inputs
-  (they are decoded with the serialization recorded on the row, then converted to the declared parameter types), the
-  queue service records that cause as the workflow's error and goes on with the others.
+- **A row of a workflow not registered here.** A queue service claims only workflows its executor registered (by
+  `name/class/instance`). Any other row stays `ENQUEUED`, takes no concurrency slot and waits for an executor that has
+  it — a local gap, never an `ERROR`. A versionless launch re-enqueues its rows of every version, so this matters there.
+- **A row whose data cannot be read.** Inputs are decoded with the serialization recorded on the row, then converted to
+  the declared parameter types. When that fails (an unknown serialization, a value that does not decode — any exception
+  the serializer throws, such as `csharp_stj` `{}` failing in `Type.GetType(null)` —, a value that does not fit), the
+  workflow fails with that cause as its error, written under the claim's token, and the others go on.
+- **Serialization across runtimes.** A row keeps its serialization: each checkpoint is read with the serialization
+  recorded beside it (and converted to the step's declared result type), and new step results and the outcome are
+  written with the row's serializer, not the executor's.
 - **Unfenced side channels.** Only step results and the output and error are fenced. Streams, events, sends and child
   workflow starts are not, so a stale execution can still write those until its next step or its end.
 - **`MaxRecoveryAttempts` overflow bug** (fixed in DBOS-25): Using `int.MaxValue` as the default caused
@@ -115,5 +128,8 @@ Read from `src/Dbos.Transact/Dbos.cs` (`LaunchAsync`), `src/Dbos.Transact/Execut
 (`RecoverPendingWorkflowsAsync`, `ExecuteWorkflowByIdAsync`), the `ReenqueueForRecoveryAsync` and step/workflow write
 methods of the SQLite and Postgres DAOs, `src/Dbos.Transact/Conductor/Conductor.cs` (`HandleRecoveryAsync`) and
 `src/Dbos.Transact/Admin/AdminServer.cs` (`WorkflowRecoveryAsync`); Java reference `DBOSExecutor.recoverPendingWorkflows`
-and `QueuesDAO.reenqueueForRecovery` (dbos-transact-java 926bc17). Also informed by DBOS-25 port notes (log entry
-2026-04-29) documenting the `MaxRecoveryAttempts` overflow bug.
+and `QueuesDAO.reenqueueForRecovery` (dbos-transact-java 926bc17). The claim token, the claimed start, the cancel that
+clears the token and the per-row serializers come from review round 2 of the fix, after Java's
+`QueuesDAO.startQueuedWorkflows`, `DBOSExecutor.executeWorkflowById(workflowId, ownerXid)` and
+`WorkflowDAO.cancelOwnedWorkflow`. Also informed by DBOS-25 port notes (log entry 2026-04-29) documenting the
+`MaxRecoveryAttempts` overflow bug.

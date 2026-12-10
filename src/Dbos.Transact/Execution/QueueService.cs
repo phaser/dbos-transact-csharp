@@ -123,28 +123,25 @@ public sealed class QueueService : IAsyncDisposable
     private async Task ProcessPartitionAsync(Queue queue, string? partition, CancellationToken ct)
     {
         // Claims only workflows of this executor's application version (or of none), as Java's QueueService: a
-        // recovered workflow keeps its version, and runs only on an executor of that version.
+        // recovered workflow keeps its version, and runs only on an executor of that version. And only workflows
+        // registered here: another row stays ENQUEUED, takes no concurrency slot, and waits for an executor that has
+        // it. The claim installs this poll's owner token, and each start runs only under it, as Java's.
+        var claimToken = Guid.NewGuid().ToString();
         var workflowIds = await _db.GetAndStartQueuedWorkflowsAsync(
-            queue, _executor.ExecutorId, _executor.LatestApplicationVersion, partition, ct).ConfigureAwait(false);
+            queue, _executor.ExecutorId, _executor.LatestApplicationVersion, partition,
+            claimToken, _executor.RegisteredWorkflowNames, ct).ConfigureAwait(false);
 
         foreach (var id in workflowIds)
         {
             try
             {
-                await _executor.ExecuteWorkflowByIdAsync(
-                    id, isRecoveryRequest: false, isDequeuedRequest: true, ct).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is DbosWorkflowFunctionNotFoundException or DbosWorkflowInputsException)
-            {
-                // This workflow cannot start here. It fails alone, with its cause recorded as its error; the others
-                // go on. If even that write fails, the row stays PENDING under this executor and its next launch
-                // recovers it.
-                try { await _executor.RecordDispatchFailureAsync(id, ex, ct).ConfigureAwait(false); }
-                catch (Exception) when (!ct.IsCancellationRequested) { /* the others go on */ }
+                await _executor.ExecuteClaimedWorkflowAsync(id, claimToken, ct).ConfigureAwait(false);
             }
             catch (Exception) when (!ct.IsCancellationRequested)
             {
-                /* the database refused the start (dead-lettered, or a transient error); the others go on */
+                // The start was refused by the database: dead-lettered (recorded on the row), no longer owned
+                // (cancelled or claimed again since; the new state stands), or a transient error (the row stays PENDING
+                // under this executor and its next recovery re-enqueues it). The others go on.
             }
         }
     }
