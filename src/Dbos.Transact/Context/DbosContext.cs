@@ -65,7 +65,14 @@ public sealed class DbosContext
         _timeout = other._timeout;
         _deadline = other._deadline;
         _serialization = other._serialization;
+        OwnerXid = other.OwnerXid;
     }
+
+    /// <summary>
+    /// The owner token of the execution this context belongs to. Its step results and its outcome are recorded only
+    /// while the workflow row still holds it. Null outside an execution, and then nothing is checked.
+    /// </summary>
+    internal string? OwnerXid { get; init; }
 
     public bool IsInWorkflow => _workflowId != null;
     public bool IsInStep => _stepFunctionId.HasValue;

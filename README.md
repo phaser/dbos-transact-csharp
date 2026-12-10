@@ -100,6 +100,34 @@ services.AddDbosWorkflow<IMyWorkflow, MyWorkflow>();
 
 For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csharp-programming-guide.md).
 
+### Recovery after a restart
+
+`LaunchAsync` resumes the workflows that this executor left `PENDING` when its previous process stopped.
+
+- **A stable, unique `ExecutorId`.** Launch finds those workflows by executor ID. The default ID is random for each
+  process, so with the default a restarted process recovers nothing at launch. Give each process an ID that survives
+  its restarts and that no other live process uses. Two live processes with one ID are a misconfiguration: DBOS still
+  lets only one execution of a workflow record its progress, and the other one stops at its next checkpoint.
+- **Through a queue.** Launch runs no workflow itself. It returns each recovered workflow to its queue, or to the
+  internal queue `_dbos_internal_queue` when the workflow was started directly, and the workflow runs when a queue
+  service claims it, after launch returns. Every process polls the internal queue, also when `ListenQueues` names
+  other queues. A recovered workflow that cannot start on the executor that claims it (its function is not registered
+  there, or its inputs cannot be read) fails alone with that cause as its error.
+- **The version rule.** Launch recovers only the workflows of its own `AppVersion`; with no `AppVersion` set, it
+  recovers its workflows of every version. The admin server's `/dbos-workflow-recovery` and the Conductor recover
+  every version. A queue service claims only workflows of its own version (or of none), so a workflow recovered for
+  another version waits for an executor of that version.
+- **The Conductor rule.** With a `ConductorKey`, launch skips its own recovery: the Conductor decides which executors
+  are gone and requests their recovery. `LaunchAsync` does not start a Conductor.
+- **What a checkpoint recovers.** A recovered workflow runs again from the start with the inputs recorded when it
+  started. Each step whose result (output or error) was recorded returns that result without running again; a step
+  that was running when the process stopped runs again, so steps run at least once. Each recovered start counts an
+  attempt: past `MaxRecoveryAttempts` + 1 attempts (default 100) the workflow is marked
+  `MAX_RECOVERY_ATTEMPTS_EXCEEDED` and keeps its queue.
+- **Known limit.** Only step results and the workflow's output or error are fenced: an execution that has lost its
+  workflow to a newer one cannot record them. Streams, events, messages it sends and child workflows it starts are not
+  fenced yet, so a stale execution can still write those until its next step or its end.
+
 ## Packages
 
 | NuGet | Role |

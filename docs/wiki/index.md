@@ -1,7 +1,7 @@
 ---
 title: "Knowledge Base Index"
 type: index
-updated: 2026-05-03
+updated: 2026-12-10
 ---
 
 # Knowledge Base Index
@@ -24,10 +24,10 @@ Master catalog of all wiki pages. Every page in the wiki must have an entry here
 | [[concepts/asynclocal-vs-threadlocal]] | csharp, async, context, port-decision, foundational | high | 2026-04-25 |
 | [[concepts/appversion-signature-hashing]] | csharp, port-decision, versioning, foundational | high | 2026-04-25 |
 | [[concepts/stj-polymorphic-discriminator]] | csharp, serialization, port-decision, conductor-protocol, json, foundational | high | 2026-04-25 |
-| [[concepts/queue-dequeue-flow]] | queues, executor, serialization, port-decision, foundational | high | 2026-04-27 |
+| [[concepts/queue-dequeue-flow]] | queues, executor, serialization, port-decision, foundational | high | 2026-12-10 |
 | [[concepts/scheduler-leadership-and-cron]] | scheduler, executor, cron, leadership, port-decision, foundational | high | 2026-04-27 |
 | [[concepts/step-retry-policy]] | core, workflows, steps, retries, resilience, foundational | high | 2026-05-03 |
-| [[concepts/workflow-recovery]] | core, workflows, recovery, resilience, conductor, admin, foundational | high | 2026-05-03 |
+| [[concepts/workflow-recovery]] | core, workflows, recovery, resilience, conductor, admin, queues, port-decision, foundational | high | 2026-12-10 |
 
 ## Entities
 

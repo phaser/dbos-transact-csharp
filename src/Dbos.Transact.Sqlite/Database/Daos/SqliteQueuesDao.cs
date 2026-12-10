@@ -221,4 +221,37 @@ public sealed class SqliteQueuesDao : QueuesDao
 
         return updated;
     }
+
+    public override async Task<IReadOnlyList<string>> ReenqueueForRecoveryAsync(
+        IReadOnlyList<string> executorIds, string? appVersion, string recoveryQueueName, CancellationToken ct = default)
+    {
+        if (executorIds.Count == 0)
+            return [];
+
+        var parameters = new DynamicParameters();
+        var placeholders = executorIds.Select((id, i) => { parameters.Add($"e{i}", id); return $"@e{i}"; });
+        parameters.Add("Enqueued", WorkflowState.Enqueued.ToDbString());
+        parameters.Add("Pending", WorkflowState.Pending.ToDbString());
+        parameters.Add("RecoveryQueue", recoveryQueueName);
+        parameters.Add("AppVersion", appVersion);
+        // One statement: a row is either returned to its queue here or left alone, and the queue's ENQUEUED -> PENDING
+        // claim then admits exactly one runner. Clearing owner_xid stops an execution still running at its next
+        // checkpoint.
+        var sql = $"""
+            UPDATE workflow_status
+               SET status = @Enqueued,
+                   started_at_epoch_ms = NULL,
+                   owner_xid = NULL,
+                   updated_at = (CAST(strftime('%s', 'now') AS INTEGER) * 1000),
+                   queue_name = COALESCE(NULLIF(queue_name, ''), @RecoveryQueue)
+             WHERE status = @Pending
+               AND executor_id IN ({string.Join(',', placeholders)})
+               AND (@AppVersion IS NULL OR application_version = @AppVersion)
+            RETURNING workflow_uuid
+            """;
+        await using var connection = _connectionFactory();
+        await connection.OpenAsync(ct).ConfigureAwait(false);
+        var ids = await connection.QueryAsync<string>(new CommandDefinition(sql, parameters, cancellationToken: ct)).ConfigureAwait(false);
+        return ids.ToList();
+    }
 }

@@ -3,7 +3,7 @@ title: "Queue Dequeue Flow"
 type: concept
 tags: [queues, executor, serialization, port-decision, foundational]
 created: 2026-04-27
-updated: 2026-04-27
+updated: 2026-12-10
 sources: []
 confidence: high
 ---
@@ -33,10 +33,10 @@ This guard must be first: `InitWorkflowStatusAsync` returns `ShouldExecuteOnThis
 ### Phase 2 — Dequeue (QueueService → ExecuteWorkflowByIdAsync)
 
 1. `QueueService.RunQueuePollerAsync` calls `ProcessPartitionAsync` on a per-queue loop.
-2. `GetAndStartQueuedWorkflowsAsync` transitions ENQUEUED → PENDING in the DB and returns the workflow IDs.
-3. `ExecuteWorkflowByIdAsync` looks up the `RegisteredWorkflow` in `_workflowMap`, fetches raw input JSON via `GetWorkflowInputsAsync`, deserializes it, and calls `StartWorkflowAsync` with `QueueName=null` and `isDequeuedRequest=true`.
-4. `InitWorkflowStatusAsync` ON CONFLICT UPDATE increments `recovery_attempts` and returns `ShouldExecuteOnThisExecutor=true`.
-5. The QueueName guard is skipped (null), so the workflow body executes.
+2. `GetAndStartQueuedWorkflowsAsync` transitions ENQUEUED → PENDING in the DB and returns the workflow IDs. It claims rows of the executor's `AppVersion` or of none (`LatestApplicationVersion`, as Java's QueueService). Every executor polls `_dbos_internal_queue`, where [[concepts/workflow-recovery]] puts recovered workflows that were started directly, also when `ListenQueues` names other queues.
+3. `ExecuteWorkflowByIdAsync` looks up the `RegisteredWorkflow` in `_workflowMap`, fetches raw input JSON via `GetWorkflowInputsAsync`, decodes it with the serialization recorded on the row (`GetWorkflowSerializationAsync`; portable inputs as an array or as the `positionalArgs` envelope of the other runtimes), converts the values to the declared parameter types, and starts the workflow with `QueueName=null` and `isDequeuedRequest=true`.
+4. `InitWorkflowStatusAsync` ON CONFLICT UPDATE increments `recovery_attempts`, installs a fresh owner token (`owner_xid`) when the row is PENDING, and returns `ShouldExecuteOnThisExecutor=true` with that token.
+5. The QueueName guard is skipped (null), and the body executes only if the row is PENDING (a row cancelled after its claim is left as it is). Its step results, output and error are written only under its owner token.
 6. Result is written to DB; `WorkflowHandleDbPoll` on the caller's handle sees `SUCCESS`.
 
 ## Key Parameters
@@ -68,7 +68,7 @@ Workflow args are serialized as `object?[]` via `DbosJsonSerializer`. STJ deseri
 
 ### Missing RegisterWorkflow
 
-If `RegisterWorkflow` is not called before the queue service dequeues a workflow, `ExecuteWorkflowByIdAsync` throws `InvalidOperationException: Workflow '...' is not registered on this executor.` The queue service catches this and continues processing other IDs, but the workflow stays stuck in PENDING.
+If `RegisterWorkflow` is not called before the queue service dequeues a workflow, `ExecuteWorkflowByIdAsync` throws `DbosWorkflowFunctionNotFoundException`; inputs it cannot read (an unknown serialization, values that do not decode or do not match the declared parameters, named arguments) throw `DbosWorkflowInputsException`. The queue service records either as that workflow's error (`ERROR`) and continues with the other IDs. Before the launch-recovery fix it left the workflow stuck in PENDING.
 
 ### DB Locking Strategy Differences
 
@@ -88,4 +88,4 @@ If `RegisterWorkflow` is not called before the queue service dequeues a workflow
 
 ## Sources
 
-Derived from DBOS-23 implementation (PR #43). Reference: Java `DBOSExecutor.executeWorkflow` line 1463-1481, Java `QueuesDAO.getAndStartQueuedWorkflowsAsync`.
+Derived from DBOS-23 implementation (PR #43). Reference: Java `DBOSExecutor.executeWorkflow` line 1463-1481, Java `QueuesDAO.getAndStartQueuedWorkflowsAsync`. Version claim, internal queue, input decoding and owner token: launch-recovery fix (branch `fix-launch-recovery`), after Java's `QueueService` and `DBOSExecutor` (dbos-transact-java 926bc17).

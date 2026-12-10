@@ -17,9 +17,17 @@ public abstract class WorkflowDao
         bool isDequeuedRequest,
         CancellationToken ct = default);
 
-    public abstract Task RecordWorkflowOutputAsync(string workflowId, string? result, CancellationToken ct = default);
+    /// <summary>
+    /// Records the workflow's output. With an <paramref name="ownerXid" />, only while the row still holds that owner
+    /// token; otherwise throws <see cref="Exceptions.DbosWorkflowOwnershipLostException" />.
+    /// </summary>
+    public abstract Task RecordWorkflowOutputAsync(string workflowId, string? result, string? ownerXid, CancellationToken ct = default);
 
-    public abstract Task RecordWorkflowErrorAsync(string workflowId, string? errorPayload, CancellationToken ct = default);
+    /// <summary>
+    /// Records the workflow's error. With an <paramref name="ownerXid" />, only while the row still holds that owner
+    /// token; otherwise throws <see cref="Exceptions.DbosWorkflowOwnershipLostException" />.
+    /// </summary>
+    public abstract Task RecordWorkflowErrorAsync(string workflowId, string? errorPayload, string? ownerXid, CancellationToken ct = default);
 
     public abstract Task<WorkflowStatus?> GetWorkflowStatusAsync(string workflowId, CancellationToken ct = default);
 

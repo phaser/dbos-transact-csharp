@@ -1,5 +1,6 @@
 using System.Reflection;
 using Dbos.Transact.Database;
+using Dbos.Transact.Exceptions;
 using Dbos.Transact.Execution;
 using Dbos.Transact.Internal;
 using Dbos.Transact.Json;
@@ -8,6 +9,7 @@ using Dbos.Transact.Postgres.Database;
 using Dbos.Transact.Sqlite.Database;
 using Dbos.Transact.Tests.Fixtures;
 using Dbos.Transact.Workflow;
+using Dbos.Transact.Workflow.Internal;
 using Microsoft.Data.Sqlite;
 using Npgsql;
 
@@ -61,10 +63,160 @@ file static class QueueWorkflowHostHelper
     }
 }
 
+// Rows left PENDING by a process that stopped, written the way another process (or runtime) recorded them.
+file static class AbandonedRows
+{
+    public static async Task<string> SeedAsync(
+        SystemDatabase db, string executorId, string appVersion, string workflowName, string? inputs, string serialization)
+    {
+        var id = Guid.NewGuid().ToString();
+        await db.InitWorkflowStatusAsync(
+            new WorkflowStatusInternal(
+                WorkflowId: id, WorkflowName: workflowName, ClassName: nameof(QueueWorkflowHost), InstanceName: null,
+                QueueName: null, DeduplicationId: null, Priority: null, QueuePartitionKey: null, Delay: null,
+                AuthenticatedUser: null, AssumedRole: null, AuthenticatedRoles: null, Inputs: inputs,
+                ExecutorId: executorId, AppVersion: appVersion, AppId: null, Timeout: null, Deadline: null,
+                ParentWorkflowId: null, Serialization: serialization),
+            maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
+        return id;
+    }
+
+    // Counts earlier recoveries of a PENDING row, as each recovery start does.
+    public static async Task AddAttemptsAsync(SystemDatabase db, string id, string executorId, string appVersion, int attempts)
+    {
+        var row = new WorkflowStatusInternal(
+            WorkflowId: id, WorkflowName: "RunAsync", ClassName: nameof(QueueWorkflowHost), InstanceName: null,
+            QueueName: null, DeduplicationId: null, Priority: null, QueuePartitionKey: null, Delay: null,
+            AuthenticatedUser: null, AssumedRole: null, AuthenticatedRoles: null, Inputs: null,
+            ExecutorId: executorId, AppVersion: appVersion, AppId: null, Timeout: null, Deadline: null,
+            ParentWorkflowId: null, Serialization: DbosJsonSerializer.Instance.Name);
+        for (var i = 0; i < attempts; i++)
+            await db.InitWorkflowStatusAsync(row, maxRetries: 100, isRecoveryRequest: true, isDequeuedRequest: false);
+    }
+
+    public static async Task<WorkflowStatus> WaitForStateAsync(SystemDatabase db, string id, WorkflowState state)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (true)
+        {
+            var status = (await db.GetWorkflowStatusAsync(id, cts.Token))!;
+            if (status.Status == state)
+                return status;
+            await Task.Delay(TimeSpan.FromMilliseconds(20), cts.Token);
+        }
+    }
+}
+
 // ── Shared test logic ─────────────────────────────────────────────────────────
 
 file static class QueueServiceTests
 {
+    private static readonly TimeSpan Patience = TimeSpan.FromSeconds(30);
+
+    private static string Unique(string what) => $"{what}-{Guid.NewGuid():N}";
+
+    // Recovered workflows run through the internal queue, which a queue service always polls, whatever it listens to.
+    // A row that cannot start here fails alone with its cause recorded; the rows around it run. Rows recorded with the
+    // portable serializer, in this port's array form or in the positionalArgs envelope of the other runtimes, are
+    // decoded with that serializer and converted to the declared parameter types.
+    public static async Task ARecoveredRowThatCannotStartFailsAloneAndItsSiblingsRun(SystemDatabase db)
+    {
+        var deadExecutor = Unique("dead");
+        var version = Unique("v");
+        var svc = new QueueTrackingStepService();
+        var executor = new DbosExecutor(db, DbosJsonSerializer.Instance, executorId: deadExecutor, appVersion: version);
+        var proxy = DbosProxyFactory.CreateProxy<IQueueStepService>(svc, null, executor.CreateInvocationHandler());
+        executor.RegisterWorkflow(QueueWorkflowHostHelper.BuildWorkflow(proxy));
+
+        var unregistered = await AbandonedRows.SeedAsync(db, deadExecutor, version, "NotRegisteredHere",
+            DbosJsonSerializer.Instance.Serialize(new object?[] { 1 }), DbosJsonSerializer.Instance.Name);
+        var undecodable = await AbandonedRows.SeedAsync(db, deadExecutor, version, "RunAsync",
+            "not json", DbosJsonSerializer.Instance.Name);
+        var unknownSerializer = await AbandonedRows.SeedAsync(db, deadExecutor, version, "RunAsync",
+            "[1]", "some_other_format");
+        var portableArray = await AbandonedRows.SeedAsync(db, deadExecutor, version, "RunAsync",
+            DbosPortableSerializer.Instance.Serialize(new object?[] { 5 }), DbosPortableSerializer.SerializerName);
+        var portableEnvelope = await AbandonedRows.SeedAsync(db, deadExecutor, version, "RunAsync",
+            DbosPortableSerializer.SerializeArgs([7], namedArgs: null), DbosPortableSerializer.SerializerName);
+        var namedArgs = await AbandonedRows.SeedAsync(db, deadExecutor, version, "RunAsync",
+            DbosPortableSerializer.SerializeArgs([3], new Dictionary<string, object?> { ["extra"] = 4 }),
+            DbosPortableSerializer.SerializerName);
+        var healthy = await AbandonedRows.SeedAsync(db, deadExecutor, version, "RunAsync",
+            DbosJsonSerializer.Instance.Serialize(new object?[] { 1 }), DbosJsonSerializer.Instance.Name);
+
+        var recovered = await executor.RecoverPendingWorkflowsAsync([deadExecutor], version, CancellationToken.None);
+        Assert.Equal(7, recovered.Count);
+
+        await using var queueService = new QueueService(executor, db);
+        queueService.SetSpeedupForTest();
+        queueService.Start([new Queue(Constants.DbosInternalQueue)], new HashSet<string> { "another-queue" });
+
+        Assert.Equal(6, await db.AwaitWorkflowResultAsync<int>(portableArray, DbosJsonSerializer.Instance).WaitAsync(Patience));
+        Assert.Equal(8, await db.AwaitWorkflowResultAsync<int>(portableEnvelope, DbosJsonSerializer.Instance).WaitAsync(Patience));
+        Assert.Equal(2, await db.AwaitWorkflowResultAsync<int>(healthy, DbosJsonSerializer.Instance).WaitAsync(Patience));
+
+        var notRegistered = await AbandonedRows.WaitForStateAsync(db, unregistered, WorkflowState.Error);
+        Assert.Contains(nameof(DbosWorkflowFunctionNotFoundException), notRegistered.Error!.SerializedError);
+        var notDecoded = await AbandonedRows.WaitForStateAsync(db, undecodable, WorkflowState.Error);
+        Assert.Contains(nameof(DbosWorkflowInputsException), notDecoded.Error!.SerializedError);
+        var notKnown = await AbandonedRows.WaitForStateAsync(db, unknownSerializer, WorkflowState.Error);
+        Assert.Contains("some_other_format", notKnown.Error!.SerializedError);
+        var named = await AbandonedRows.WaitForStateAsync(db, namedArgs, WorkflowState.Error);
+        Assert.Contains("named arguments", named.Error!.SerializedError);
+        Assert.Equal(3, svc.InvocationCount);
+    }
+
+    // The dead-letter cutoff is attempts > MaxRecoveryAttempts + 1. A workflow past it is dead-lettered on its queue;
+    // its sibling at the cutoff runs.
+    public static async Task AnExhaustedWorkflowIsDeadLetteredOnItsQueueAndItsSiblingAtTheCutoffRuns(SystemDatabase db)
+    {
+        var deadExecutor = Unique("dead");
+        var version = Unique("v");
+        var svc = new QueueTrackingStepService();
+        var executor = new DbosExecutor(db, DbosJsonSerializer.Instance, executorId: deadExecutor, appVersion: version);
+        var proxy = DbosProxyFactory.CreateProxy<IQueueStepService>(svc, null, executor.CreateInvocationHandler());
+        var workflow = QueueWorkflowHostHelper.BuildWorkflow(proxy); // MaxRecoveryAttempts: 3, so the cutoff is 4
+        executor.RegisterWorkflow(workflow);
+        var inputs = DbosJsonSerializer.Instance.Serialize(new object?[] { 1 });
+
+        var exhausted = await AbandonedRows.SeedAsync(db, deadExecutor, version, "RunAsync", inputs, DbosJsonSerializer.Instance.Name);
+        var atCutoff = await AbandonedRows.SeedAsync(db, deadExecutor, version, "RunAsync", inputs, DbosJsonSerializer.Instance.Name);
+        // Seeded with 1 attempt each. The dequeue start adds one: 4 + 1 = 5 > 4 for one, 3 + 1 = 4 for the other.
+        await AbandonedRows.AddAttemptsAsync(db, exhausted, deadExecutor, version, 3);
+        await AbandonedRows.AddAttemptsAsync(db, atCutoff, deadExecutor, version, 2);
+
+        await executor.RecoverPendingWorkflowsAsync([deadExecutor], version, CancellationToken.None);
+        await using var queueService = new QueueService(executor, db);
+        queueService.SetSpeedupForTest();
+        queueService.Start([new Queue(Constants.DbosInternalQueue)], new HashSet<string>());
+
+        Assert.Equal(2, await db.AwaitWorkflowResultAsync<int>(atCutoff, DbosJsonSerializer.Instance).WaitAsync(Patience));
+        Assert.Equal(4, (await db.GetWorkflowStatusAsync(atCutoff))!.RecoveryAttempts);
+
+        var deadLettered = await AbandonedRows.WaitForStateAsync(db, exhausted, WorkflowState.MaxRecoveryAttemptsExceeded);
+        Assert.Equal(5, deadLettered.RecoveryAttempts);
+        Assert.Equal(Constants.DbosInternalQueue, deadLettered.QueueName); // kept, as Java's dead letter does
+        Assert.Equal(1, svc.InvocationCount); // only the sibling ran
+    }
+
+    // A queue service claims the workflows of its executor's application version (as Java's QueueService), not only
+    // those recorded with none.
+    public static async Task AQueueServiceRunsWorkflowsOfItsApplicationVersion(SystemDatabase db)
+    {
+        var svc = new QueueTrackingStepService();
+        var executor = new DbosExecutor(db, DbosJsonSerializer.Instance, executorId: Unique("exec"), appVersion: Unique("v"));
+        var proxy = DbosProxyFactory.CreateProxy<IQueueStepService>(svc, null, executor.CreateInvocationHandler());
+        var rw = QueueWorkflowHostHelper.BuildWorkflow(proxy);
+        executor.RegisterWorkflow(rw);
+
+        await using var queueService = new QueueService(executor, db);
+        queueService.SetSpeedupForTest();
+        var queue = new Queue(Unique("versioned-q"));
+        queueService.Start([queue], new HashSet<string>());
+
+        var handle = await executor.StartWorkflowAsync<int>(rw, args: [5], options: new StartWorkflowOptions { QueueName = queue.Name });
+        Assert.Equal(6, await handle.GetResultAsync().WaitAsync(Patience));
+    }
     public static async Task EnqueueDequeue_WorkflowCompletesViaQueue(SystemDatabase db)
     {
         var svc = new QueueTrackingStepService();
@@ -183,6 +335,27 @@ public sealed class PostgresQueueServiceTests : IClassFixture<PostgresFixture>, 
         await QueueServiceTests.WorkerConcurrencyLimit_LimitsPerExecutorDequeue(db);
     }
 
+    [Fact]
+    public async Task ARecoveredRowThatCannotStartFailsAloneAndItsSiblingsRun()
+    {
+        await using var db = OpenDb();
+        await QueueServiceTests.ARecoveredRowThatCannotStartFailsAloneAndItsSiblingsRun(db);
+    }
+
+    [Fact]
+    public async Task AnExhaustedWorkflowIsDeadLetteredOnItsQueueAndItsSiblingAtTheCutoffRuns()
+    {
+        await using var db = OpenDb();
+        await QueueServiceTests.AnExhaustedWorkflowIsDeadLetteredOnItsQueueAndItsSiblingAtTheCutoffRuns(db);
+    }
+
+    [Fact]
+    public async Task AQueueServiceRunsWorkflowsOfItsApplicationVersion()
+    {
+        await using var db = OpenDb();
+        await QueueServiceTests.AQueueServiceRunsWorkflowsOfItsApplicationVersion(db);
+    }
+
     /// <summary>PG-only: two workers racing for the same queue claim distinct items via SKIP LOCKED.</summary>
     [Fact]
     public async Task SkipLocked_MultipleWorkers_ClaimDistinctItems()
@@ -249,6 +422,27 @@ public sealed class SqliteQueueServiceTests : IAsyncLifetime, IDisposable
     {
         await using var db = OpenDb();
         await QueueServiceTests.WorkerConcurrencyLimit_LimitsPerExecutorDequeue(db);
+    }
+
+    [Fact]
+    public async Task ARecoveredRowThatCannotStartFailsAloneAndItsSiblingsRun()
+    {
+        await using var db = OpenDb();
+        await QueueServiceTests.ARecoveredRowThatCannotStartFailsAloneAndItsSiblingsRun(db);
+    }
+
+    [Fact]
+    public async Task AnExhaustedWorkflowIsDeadLetteredOnItsQueueAndItsSiblingAtTheCutoffRuns()
+    {
+        await using var db = OpenDb();
+        await QueueServiceTests.AnExhaustedWorkflowIsDeadLetteredOnItsQueueAndItsSiblingAtTheCutoffRuns(db);
+    }
+
+    [Fact]
+    public async Task AQueueServiceRunsWorkflowsOfItsApplicationVersion()
+    {
+        await using var db = OpenDb();
+        await QueueServiceTests.AQueueServiceRunsWorkflowsOfItsApplicationVersion(db);
     }
 
     /// <summary>SQLite-only: BEGIN IMMEDIATE serializes concurrent dequeue — no double-claim.</summary>

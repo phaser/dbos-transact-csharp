@@ -1,4 +1,5 @@
 using Dbos.Transact.Database;
+using Dbos.Transact.Exceptions;
 using Dbos.Transact.Workflow;
 
 namespace Dbos.Transact.Execution;
@@ -37,8 +38,9 @@ public sealed class QueueService : IAsyncDisposable
     /// <summary>
     /// Starts background poller tasks for each queue in <paramref name="queues"/> that is
     /// also in <paramref name="listenQueues"/> (or if <paramref name="listenQueues"/> is empty,
-    /// for all queues). Also starts the delayed-workflow transition timer.
-    /// Port of Java's <c>start</c>.
+    /// for all queues), and always for the internal queue, which carries recovered workflows. Also starts the
+    /// delayed-workflow transition timer.
+    /// Port of Java's <c>start</c> and <c>isListening</c>.
     /// </summary>
     public void Start(IReadOnlyCollection<Queue> queues, IReadOnlySet<string> listenQueues)
     {
@@ -49,7 +51,9 @@ public sealed class QueueService : IAsyncDisposable
 
         foreach (var queue in queues)
         {
-            var listening = listenQueues.Count == 0 || listenQueues.Contains(queue.Name);
+            var listening = queue.Name == Constants.DbosInternalQueue
+                || listenQueues.Count == 0
+                || listenQueues.Contains(queue.Name);
             if (!listening)
                 continue;
 
@@ -118,8 +122,10 @@ public sealed class QueueService : IAsyncDisposable
 
     private async Task ProcessPartitionAsync(Queue queue, string? partition, CancellationToken ct)
     {
+        // Claims only workflows of this executor's application version (or of none), as Java's QueueService: a
+        // recovered workflow keeps its version, and runs only on an executor of that version.
         var workflowIds = await _db.GetAndStartQueuedWorkflowsAsync(
-            queue, _executor.ExecutorId, appVersion: null, partition, ct).ConfigureAwait(false);
+            queue, _executor.ExecutorId, _executor.LatestApplicationVersion, partition, ct).ConfigureAwait(false);
 
         foreach (var id in workflowIds)
         {
@@ -128,7 +134,18 @@ public sealed class QueueService : IAsyncDisposable
                 await _executor.ExecuteWorkflowByIdAsync(
                     id, isRecoveryRequest: false, isDequeuedRequest: true, ct).ConfigureAwait(false);
             }
-            catch (Exception) { /* logged by executor; continue processing remaining ids */ }
+            catch (Exception ex) when (ex is DbosWorkflowFunctionNotFoundException or DbosWorkflowInputsException)
+            {
+                // This workflow cannot start here. It fails alone, with its cause recorded as its error; the others
+                // go on. If even that write fails, the row stays PENDING under this executor and its next launch
+                // recovers it.
+                try { await _executor.RecordDispatchFailureAsync(id, ex, ct).ConfigureAwait(false); }
+                catch (Exception) when (!ct.IsCancellationRequested) { /* the others go on */ }
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                /* the database refused the start (dead-lettered, or a transient error); the others go on */
+            }
         }
     }
 

@@ -59,10 +59,18 @@ public abstract class SystemDatabase : IAsyncDisposable
             ct);
 
     public Task RecordWorkflowOutputAsync(string workflowId, string? result, CancellationToken ct = default) =>
-        DbRetryAsync(c => WorkflowDao.RecordWorkflowOutputAsync(workflowId, result, c), ct);
+        RecordWorkflowOutputAsync(workflowId, result, ownerXid: null, ct);
+
+    /// <summary>Records the output while the row holds <paramref name="ownerXid" /> (when it is not null).</summary>
+    public Task RecordWorkflowOutputAsync(string workflowId, string? result, string? ownerXid, CancellationToken ct = default) =>
+        DbRetryAsync(c => WorkflowDao.RecordWorkflowOutputAsync(workflowId, result, ownerXid, c), ct);
 
     public Task RecordWorkflowErrorAsync(string workflowId, string? errorPayload, CancellationToken ct = default) =>
-        DbRetryAsync(c => WorkflowDao.RecordWorkflowErrorAsync(workflowId, errorPayload, c), ct);
+        RecordWorkflowErrorAsync(workflowId, errorPayload, ownerXid: null, ct);
+
+    /// <summary>Records the error while the row holds <paramref name="ownerXid" /> (when it is not null).</summary>
+    public Task RecordWorkflowErrorAsync(string workflowId, string? errorPayload, string? ownerXid, CancellationToken ct = default) =>
+        DbRetryAsync(c => WorkflowDao.RecordWorkflowErrorAsync(workflowId, errorPayload, ownerXid, c), ct);
 
     public Task<WorkflowStatus?> GetWorkflowStatusAsync(string workflowId, CancellationToken ct = default) =>
         DbRetryAsync(c => WorkflowDao.GetWorkflowStatusAsync(workflowId, c), ct);
@@ -161,7 +169,14 @@ public abstract class SystemDatabase : IAsyncDisposable
     }
 
     /// <summary>Opens a connection and durably records a completed step result.</summary>
-    public async Task RecordStepResultAsync(StepResult result, long startTimeEpochMs, CancellationToken ct = default)
+    public Task RecordStepResultAsync(StepResult result, long startTimeEpochMs, CancellationToken ct = default) =>
+        RecordStepResultAsync(result, startTimeEpochMs, ownerXid: null, ct);
+
+    /// <summary>
+    /// Opens a connection and durably records a completed step result, while the workflow row holds
+    /// <paramref name="ownerXid" /> (when it is not null).
+    /// </summary>
+    public async Task RecordStepResultAsync(StepResult result, long startTimeEpochMs, string? ownerXid, CancellationToken ct = default)
     {
         var endTimeEpochMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         for (int attempt = 1; ; attempt++)
@@ -169,7 +184,7 @@ public abstract class SystemDatabase : IAsyncDisposable
             try
             {
                 await using var connection = await OpenConnectionAsync(ct).ConfigureAwait(false);
-                await StepsDao.RecordStepResultTxnAsync(connection, result, startTimeEpochMs, endTimeEpochMs, ct).ConfigureAwait(false);
+                await StepsDao.RecordStepResultTxnAsync(connection, result, startTimeEpochMs, endTimeEpochMs, ownerXid, ct).ConfigureAwait(false);
                 return;
             }
             catch (Exception ex) when (attempt < MaxRetries && IsRetryable(ex))
@@ -191,6 +206,11 @@ public abstract class SystemDatabase : IAsyncDisposable
     public Task<IReadOnlyList<string>> GetAndStartQueuedWorkflowsAsync(
         Queue queue, string executorId, string? appVersion, string? partitionKey, CancellationToken ct = default) =>
         DbRetryAsync(c => QueuesDao.GetAndStartQueuedWorkflowsAsync(queue, executorId, appVersion, partitionKey, c), ct);
+
+    /// <inheritdoc cref="Daos.QueuesDao.ReenqueueForRecoveryAsync" />
+    public Task<IReadOnlyList<string>> ReenqueueForRecoveryAsync(
+        IReadOnlyList<string> executorIds, string? appVersion, string recoveryQueueName, CancellationToken ct = default) =>
+        DbRetryAsync(c => QueuesDao.ReenqueueForRecoveryAsync(executorIds, appVersion, recoveryQueueName, c), ct);
 
     // ── Notifications / Events ────────────────────────────────────────────
 

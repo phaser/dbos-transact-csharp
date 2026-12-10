@@ -225,3 +225,13 @@ Each entry follows this format:
   - All code examples in the raw source are verified against the actual C# public API (read from source files in `src/Dbos.Transact/`).
   - SQLite dialect alternative (`UseSqlite`) documented as a zero-dependency local-dev path — not covered in the Java guide.
   - NuGet package version anchored at `0.0.0-alpha.0.35` (first published alpha, tagged `v0.1.0-alpha.1` on 2026-05-02).
+
+### 2026-12-10 — Port Decision Capture
+
+- **Source/Trigger**: Launch-recovery fix (branch `fix-launch-recovery`, review findings 1-7).
+- **Pages created**: —
+- **Pages updated**: `concepts/workflow-recovery.md` (rewritten), `concepts/queue-dequeue-flow.md` (phase 2 steps, missing-registration pitfall), `index.md` (dates, tags)
+- **Notes**:
+  - **Recovery goes through the queue**: as Java's `recoverPendingWorkflows`, recovery re-enqueues `PENDING` rows in one statement and clears their owner token; the queue's `ENQUEUED → PENDING` claim admits one runner. The page's earlier claim "nothing auto-recovers locally" no longer holds: `LaunchAsync` recovers its own `ExecutorId` (not with a `ConductorKey`).
+  - **Fencing**: step results, output and error are written only under the start's owner token. Streams, events, sends and child starts are not fenced (known limit, also in the README).
+  - **Version claim**: the queue service claimed with a null version, which claims only version-less rows, so with an `AppVersion` set no queued or recovered workflow ran. It now claims with the executor's version, as Java.

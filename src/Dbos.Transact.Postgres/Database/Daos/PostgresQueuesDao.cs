@@ -232,4 +232,38 @@ public sealed class PostgresQueuesDao : QueuesDao
 
         return updated;
     }
+
+    public override async Task<IReadOnlyList<string>> ReenqueueForRecoveryAsync(
+        IReadOnlyList<string> executorIds, string? appVersion, string recoveryQueueName, CancellationToken ct = default)
+    {
+        if (executorIds.Count == 0)
+            return [];
+
+        // One statement: a row is either returned to its queue here or left alone, and the queue's ENQUEUED -> PENDING
+        // claim then admits exactly one runner. Clearing owner_xid stops an execution still running at its next
+        // checkpoint.
+        var sql = $"""
+            UPDATE {_schemaPrefix}workflow_status
+               SET status = @Enqueued,
+                   started_at_epoch_ms = NULL,
+                   owner_xid = NULL,
+                   updated_at = (EXTRACT(epoch FROM now()) * 1000::numeric)::bigint,
+                   queue_name = COALESCE(NULLIF(queue_name, ''), @RecoveryQueue)
+             WHERE status = @Pending
+               AND executor_id = ANY(@ExecutorIds)
+               AND (@AppVersion::text IS NULL OR application_version = @AppVersion)
+            RETURNING workflow_uuid
+            """;
+        await using var connection = _connectionFactory();
+        await connection.OpenAsync(ct).ConfigureAwait(false);
+        var ids = await connection.QueryAsync<string>(new CommandDefinition(sql, new
+        {
+            Enqueued = WorkflowState.Enqueued.ToDbString(),
+            Pending = WorkflowState.Pending.ToDbString(),
+            RecoveryQueue = recoveryQueueName,
+            ExecutorIds = executorIds.ToArray(),
+            AppVersion = appVersion,
+        }, cancellationToken: ct)).ConfigureAwait(false);
+        return ids.ToList();
+    }
 }

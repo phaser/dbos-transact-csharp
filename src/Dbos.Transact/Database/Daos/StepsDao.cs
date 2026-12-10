@@ -21,11 +21,17 @@ public abstract class StepsDao
         string functionName,
         CancellationToken ct = default);
 
+    /// <summary>
+    /// Records a step result once (a second result for the same step is ignored). With an
+    /// <paramref name="ownerXid" />, only while the workflow row holds that owner token, checked in the same statement;
+    /// otherwise throws <see cref="Exceptions.DbosWorkflowOwnershipLostException" />.
+    /// </summary>
     public abstract Task RecordStepResultTxnAsync(
         IDbConnection connection,
         StepResult result,
         long startTimeEpochMs,
         long endTimeEpochMs,
+        string? ownerXid,
         CancellationToken ct = default);
 
     public abstract Task<IReadOnlyList<StepInfo>> ListWorkflowStepsAsync(

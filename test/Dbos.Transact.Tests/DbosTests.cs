@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using Dbos.Transact.Migrations;
 using Dbos.Transact.Postgres;
 using Dbos.Transact.Sqlite;
@@ -48,6 +50,9 @@ file sealed class RestartGate
 {
     public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    // Runs in the workflow body once it is let go, before its second step.
+    public Func<Task>? AfterRelease { get; set; }
 }
 
 file interface IDbosRestartWorkflowService
@@ -72,6 +77,8 @@ file sealed class DbosRestartWorkflowService : IDbosRestartWorkflowService
         var first = await _steps.AddOneAsync(n);
         _gate.Reached.TrySetResult();
         await _gate.Release.Task;
+        if (_gate.AfterRelease is { } afterRelease)
+            await afterRelease();
         return await _steps.AddOneAsync(first);
     }
 }
@@ -138,11 +145,21 @@ file static class DbosTestScenarios
     private static async Task<(Dbos Dbos, DbosTestStepService Steps)> LaunchRestartProcessAsync(
         DbosBuilder builder, string executorId, RestartGate gate, string? appVersion = null)
     {
+        var (dbos, steps) = BuildRestartProcess(builder, executorId, gate, appVersion);
+        await dbos.LaunchAsync();
+        return (dbos, steps);
+    }
+
+    private static (Dbos Dbos, DbosTestStepService Steps) BuildRestartProcess(
+        DbosBuilder builder, string executorId, RestartGate gate, string? appVersion = null,
+        Func<DbosOptions, DbosOptions>? options = null)
+    {
         var steps = new DbosTestStepService();
-        var dbos = builder.WithOptions(o => o with { ExecutorId = executorId, AppVersion = appVersion }).Build();
+        var dbos = builder
+            .WithOptions(o => (options ?? (x => x))(o with { ExecutorId = executorId, AppVersion = appVersion }))
+            .Build();
         var stepProxy = dbos.RegisterProxy<IDbosTestStepService>(steps);
         dbos.RegisterProxy<IDbosRestartWorkflowService>(new DbosRestartWorkflowService(stepProxy, gate));
-        await dbos.LaunchAsync();
         return (dbos, steps);
     }
 
@@ -182,6 +199,84 @@ file static class DbosTestScenarios
         Assert.Equal(1, steps.InvocationCount);
         var status = await restarted.GetWorkflowStatusAsync(workflowId);
         Assert.Equal(WorkflowState.Success, status!.Status);
+        // It ran through the internal queue, and its one recovered start counted one attempt.
+        Assert.Equal(Constants.DbosInternalQueue, status.QueueName);
+        Assert.Equal(2, status.RecoveryAttempts);
+    }
+
+    // A launch returns workflows to their queues and runs no body itself: a recovered workflow runs once the runtime is
+    // usable, so its body can call this instance.
+    public static async Task ARecoveredWorkflowRunsAfterLaunchAndCanUseTheRuntime(Func<DbosBuilder> newBuilder)
+    {
+        var executorId = NewExecutorId();
+        var workflowId = await StartAndKillAsync(newBuilder(), executorId);
+
+        var released = new RestartGate();
+        released.Release.SetResult();
+        var (restarted, _) = BuildRestartProcess(newBuilder(), executorId, released);
+        await using var __ = restarted;
+        WorkflowState? seenFromTheBody = null;
+        released.AfterRelease = async () => seenFromTheBody = (await restarted.GetWorkflowStatusAsync(workflowId))!.Status;
+
+        await restarted.LaunchAsync();
+
+        Assert.Equal(7, await restarted.GetResultAsync<int>(workflowId).WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.Equal(WorkflowState.Pending, seenFromTheBody);
+    }
+
+    // A launch that fails after it opened the database stops what it started: nothing runs the recovered workflow, and
+    // the same instance can launch again and finish it.
+    public static async Task ALaunchThatFailsStopsWhatItStartedAndCanBeRetried(Func<DbosBuilder> newBuilder)
+    {
+        var executorId = NewExecutorId();
+        var workflowId = await StartAndKillAsync(newBuilder(), executorId);
+
+        using var occupied = new TcpListener(IPAddress.Loopback, 0);
+        occupied.Start();
+        var port = ((IPEndPoint)occupied.LocalEndpoint).Port;
+        var released = new RestartGate();
+        released.Release.SetResult();
+        var (restarted, steps) = BuildRestartProcess(newBuilder(), executorId, released,
+            options: o => o with { AdminServer = true, AdminServerPort = port });
+        await using var _ = restarted;
+
+        await Assert.ThrowsAnyAsync<Exception>(() => restarted.LaunchAsync());
+        Assert.False(restarted.IsLaunched);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => restarted.GetWorkflowStatusAsync(workflowId));
+
+        occupied.Stop();
+        await restarted.LaunchAsync();
+        Assert.Equal(7, await restarted.GetResultAsync<int>(workflowId).WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.Equal(1, steps.InvocationCount);
+    }
+
+    // With a Conductor key, the Conductor decides which executors are gone and requests their recovery. Launch starts
+    // no Conductor and leaves the workflow as it is.
+    public static async Task LaunchWithAConductorKeyLeavesRecoveryToTheConductor(Func<DbosBuilder> newBuilder)
+    {
+        var executorId = NewExecutorId();
+        var workflowId = await StartAndKillAsync(newBuilder(), executorId);
+
+        var released = new RestartGate();
+        released.Release.SetResult();
+        var (restarted, steps) = BuildRestartProcess(newBuilder(), executorId, released,
+            options: o => o with { ConductorKey = "conductor-test-key" });
+        await using var _ = restarted;
+        await restarted.LaunchAsync();
+
+        await AssertUntouchedAsync(restarted, workflowId, executorId);
+        Assert.Equal(0, steps.InvocationCount);
+    }
+
+    // When launch returns, its recovery is over. A queue only claims ENQUEUED workflows, so a workflow still PENDING
+    // then is out of the launch's scope and stays as it is: no wait is needed to see that.
+    private static async Task AssertUntouchedAsync(Dbos dbos, string workflowId, string executorId)
+    {
+        var status = await dbos.GetWorkflowStatusAsync(workflowId);
+        Assert.Equal(WorkflowState.Pending, status!.Status);
+        Assert.Equal(executorId, status.ExecutorId);
+        Assert.Equal(1, status.RecoveryAttempts);
+        Assert.Null(status.QueueName);
     }
 
     public static async Task LaunchLeavesWorkflowsOfOtherAppVersionsAlone(Func<DbosBuilder> newBuilder)
@@ -194,24 +289,21 @@ file static class DbosTestScenarios
         var (upgraded, steps) = await LaunchRestartProcessAsync(newBuilder(), executorId, released, "2.0.0");
         await using var _ = upgraded;
 
-        await Task.Delay(TimeSpan.FromSeconds(1));
-        var status = await upgraded.GetWorkflowStatusAsync(workflowId);
-        Assert.Equal(WorkflowState.Pending, status!.Status);
+        await AssertUntouchedAsync(upgraded, workflowId, executorId);
         Assert.Equal(0, steps.InvocationCount);
     }
 
     public static async Task LaunchLeavesWorkflowsOfOtherExecutorsAlone(Func<DbosBuilder> newBuilder)
     {
-        var workflowId = await StartAndKillAsync(newBuilder(), NewExecutorId());
+        var deadExecutorId = NewExecutorId();
+        var workflowId = await StartAndKillAsync(newBuilder(), deadExecutorId);
 
         var released = new RestartGate();
         released.Release.SetResult();
         var (other, steps) = await LaunchRestartProcessAsync(newBuilder(), NewExecutorId(), released);
         await using var _ = other;
 
-        await Task.Delay(TimeSpan.FromSeconds(1));
-        var status = await other.GetWorkflowStatusAsync(workflowId);
-        Assert.Equal(WorkflowState.Pending, status!.Status);
+        await AssertUntouchedAsync(other, workflowId, deadExecutorId);
         Assert.Equal(0, steps.InvocationCount);
     }
 }
@@ -247,6 +339,9 @@ public sealed class PostgresDbosTests : IClassFixture<PostgresFixture>, IAsyncLi
     [Fact] public Task LaunchResumesAWorkflowThatWasRunningWhenTheProcessStopped() => DbosTestScenarios.LaunchResumesAWorkflowThatWasRunningWhenTheProcessStopped(NewBuilder);
     [Fact] public Task LaunchLeavesWorkflowsOfOtherExecutorsAlone() => DbosTestScenarios.LaunchLeavesWorkflowsOfOtherExecutorsAlone(NewBuilder);
     [Fact] public Task LaunchLeavesWorkflowsOfOtherAppVersionsAlone() => DbosTestScenarios.LaunchLeavesWorkflowsOfOtherAppVersionsAlone(NewBuilder);
+    [Fact] public Task ARecoveredWorkflowRunsAfterLaunchAndCanUseTheRuntime() => DbosTestScenarios.ARecoveredWorkflowRunsAfterLaunchAndCanUseTheRuntime(NewBuilder);
+    [Fact] public Task ALaunchThatFailsStopsWhatItStartedAndCanBeRetried() => DbosTestScenarios.ALaunchThatFailsStopsWhatItStartedAndCanBeRetried(NewBuilder);
+    [Fact] public Task LaunchWithAConductorKeyLeavesRecoveryToTheConductor() => DbosTestScenarios.LaunchWithAConductorKeyLeavesRecoveryToTheConductor(NewBuilder);
 }
 
 // ── SQLite ────────────────────────────────────────────────────────────────────
@@ -271,6 +366,32 @@ public sealed class SqliteDbosTests : IAsyncLifetime, IDisposable
             .WithOptions(o => o with { Migrate = false })
             .UseSqlite(_fixture.ConnectionString);
 
+    // SQLite only: the tracking database is a SQLite one. A launch that fails closes the database it opened.
+    [Fact]
+    public async Task AFailedLaunchDisposesTheDatabaseItOpened()
+    {
+        using var occupied = new TcpListener(IPAddress.Loopback, 0);
+        occupied.Start();
+        var port = ((IPEndPoint)occupied.LocalEndpoint).Port;
+        var opened = new List<TrackingSqliteSystemDatabase>();
+        await using var dbos = Dbos.Builder("dbos-facade-sqlite-test")
+            .WithOptions(o => o with { Migrate = false, AdminServer = true, AdminServerPort = port })
+            .UseSystemDatabase(serializer =>
+            {
+                var db = new TrackingSqliteSystemDatabase(_fixture.ConnectionString, serializer);
+                opened.Add(db);
+                return db;
+            })
+            .Build();
+
+        await Assert.ThrowsAnyAsync<Exception>(() => dbos.LaunchAsync());
+
+        var database = Assert.Single(opened);
+        Assert.True(database.Started);
+        Assert.True(database.Disposed);
+        Assert.False(dbos.IsLaunched);
+    }
+
     [Fact] public Task RunsRegisteredWorkflowEndToEnd() => DbosTestScenarios.FacadeRunsRegisteredWorkflowEndToEnd(NewBuilder());
     [Fact] public Task RegisterAfterLaunchThrows() => DbosTestScenarios.RegisterAfterLaunchThrows(NewBuilder());
     [Fact] public Task StartBeforeLaunchThrows() => DbosTestScenarios.StartBeforeLaunchThrows(NewBuilder());
@@ -278,4 +399,7 @@ public sealed class SqliteDbosTests : IAsyncLifetime, IDisposable
     [Fact] public Task LaunchResumesAWorkflowThatWasRunningWhenTheProcessStopped() => DbosTestScenarios.LaunchResumesAWorkflowThatWasRunningWhenTheProcessStopped(NewBuilder);
     [Fact] public Task LaunchLeavesWorkflowsOfOtherExecutorsAlone() => DbosTestScenarios.LaunchLeavesWorkflowsOfOtherExecutorsAlone(NewBuilder);
     [Fact] public Task LaunchLeavesWorkflowsOfOtherAppVersionsAlone() => DbosTestScenarios.LaunchLeavesWorkflowsOfOtherAppVersionsAlone(NewBuilder);
+    [Fact] public Task ARecoveredWorkflowRunsAfterLaunchAndCanUseTheRuntime() => DbosTestScenarios.ARecoveredWorkflowRunsAfterLaunchAndCanUseTheRuntime(NewBuilder);
+    [Fact] public Task ALaunchThatFailsStopsWhatItStartedAndCanBeRetried() => DbosTestScenarios.ALaunchThatFailsStopsWhatItStartedAndCanBeRetried(NewBuilder);
+    [Fact] public Task LaunchWithAConductorKeyLeavesRecoveryToTheConductor() => DbosTestScenarios.LaunchWithAConductorKeyLeavesRecoveryToTheConductor(NewBuilder);
 }
