@@ -2,7 +2,7 @@
 
 A C#/.NET port of [dbos-transact-java](https://github.com/dbos-inc/dbos-transact-java) — a lightweight durable-workflow library built on top of a relational database.
 
-> **Status:** alpha (`0.0.0-alpha.x`) — published to NuGet for early testing. The API closely mirrors the Java reference implementation.
+> **Status:** alpha (`0.x`) — published to NuGet for early testing. The API closely mirrors the Java reference implementation.
 
 ## What DBOS Transact gives you
 
