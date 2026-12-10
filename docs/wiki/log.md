@@ -225,3 +225,60 @@ Each entry follows this format:
   - All code examples in the raw source are verified against the actual C# public API (read from source files in `src/Dbos.Transact/`).
   - SQLite dialect alternative (`UseSqlite`) documented as a zero-dependency local-dev path — not covered in the Java guide.
   - NuGet package version anchored at `0.0.0-alpha.0.35` (first published alpha, tagged `v0.1.0-alpha.1` on 2026-05-02).
+
+### 2026-12-10 — Port Decision Capture
+
+- **Source/Trigger**: Launch-recovery fix (branch `fix-launch-recovery`, review findings 1-7).
+- **Pages created**: —
+- **Pages updated**: `concepts/workflow-recovery.md` (rewritten), `concepts/queue-dequeue-flow.md` (phase 2 steps, missing-registration pitfall), `index.md` (dates, tags)
+- **Notes**:
+  - **Recovery goes through the queue**: as Java's `recoverPendingWorkflows`, recovery re-enqueues `PENDING` rows in one statement and clears their owner token; the queue's `ENQUEUED → PENDING` claim admits one runner. The page's earlier claim "nothing auto-recovers locally" no longer holds: `LaunchAsync` recovers its own `ExecutorId` (not with a `ConductorKey`).
+  - **Fencing**: step results, output and error are written only under the start's owner token. Streams, events, sends and child starts are not fenced (known limit, also in the README).
+  - **Version claim**: the queue service claimed with a null version, which claims only version-less rows, so with an `AppVersion` set no queued or recovered workflow ran. It now claims with the executor's version, as Java.
+
+### 2026-12-10 — Port Decision Capture (review round 2)
+
+- **Source/Trigger**: Launch-recovery fix, review round 2 (manager's rulings 1-7).
+- **Pages created**: —
+- **Pages updated**: `concepts/workflow-recovery.md` (fencing, attempts, pitfalls, sources), `concepts/queue-dequeue-flow.md` (phase 2, key parameters, missing-registration pitfall, sources)
+- **Notes**:
+  - **Claim token**: the queue's claim installs the owner token and counts the attempt in the statement that takes the row, guarded by `ENQUEUED`, as Java's `startQueuedWorkflows`; the start runs only while the row is `PENDING` under that token, and dead-letters under it. A claimer that paused past a recovery and a new claim starts nothing.
+  - **Cancel revokes**: a cancel clears `owner_xid`; a fenced write needs the row `PENDING` under the token. Every dispatch-originated write is fenced (data errors, deadline cancel, dead letter).
+  - **Registration filter** (port addition, Java has none): a queue service claims only workflows its executor registered. An unregistered row stays `ENQUEUED`, takes no concurrency slot, and is never marked `ERROR` (round 1 did; reverted). Undecodable inputs stay data errors (`ERROR` with cause).
+  - **Serializers**: checkpoints are read with the serialization recorded beside them (and converted to the step's result type); step results and the outcome are written with the row's serializer.
+  - **Lifecycle listener that throws**: fails the launch, which tells the listeners already notified `DbosShutDown`, stops what it started and can be retried (Java leaves services running).
+  - **Provider API changed**: release v0.2.0; the README lists the changed DAO members.
+
+### 2026-12-10 — Port Decision Capture (review round 3)
+
+- **Source/Trigger**: Launch-recovery fix, review round 3 (manager's rulings 1-7 and M01, 18:13 UTC).
+- **Pages created**: —
+- **Pages updated**: `concepts/workflow-recovery.md` (launch order, fencing, `MaxRecoveryAttempts`, pitfalls, sources), `concepts/queue-dequeue-flow.md` (phase 2, key parameters, missing-registration pitfall, sources). `index.md` unchanged: no page added, its dates are current.
+- **Notes**:
+  - **Public flags fail closed**: `StartWorkflowAsync(isDequeuedRequest: true)` and `ExecuteWorkflowByIdAsync` take a `PENDING` row only when it holds no owner token; they never replace one, count no attempt and keep the executor on a held row. No new public member: the token-bearing start stays internal.
+  - **Component-wise key**: the claim matches `name`, `class_name` and `config_name` one by one (`WorkflowKey`) before its limit; the joined `name/class/instance` string let `"A/B"` + `"C"` meet `"A"` + `"B/C"`. The dispatch and `GetRegisteredWorkflow` compare the components too. The registry itself is unchanged.
+  - **Unknown serialization = local gap**: the claim takes only rows in a serialization the executor reads (or none); the dispatch throws `DbosUnknownSerializationException` and writes nothing; `AwaitWorkflowResultAsync` no longer falls back to the caller's serializer for an unknown name (null keeps the caller's default).
+  - **Null step result** (pre-existing on main): replay goes by the checkpoint's presence; `CheckStepExecutionTxnAsync` returns null for no row, as Java's `checkStepResult`.
+  - **Listener order**: `DbosLaunched` listeners run before the queue and scheduler services start. The guarantee covers automatic admission only; a listener's own start is its own.
+  - **Null for a value parameter**: a data error, not a silent 0. **`int.MaxValue` attempts**: the cutoff is computed in `long`. **Terminal wait** (pre-existing on main): a dead-lettered workflow ends the wait with `DbosMaxRecoveryAttemptsExceededException`.
+
+### 2026-12-10 — Port Decision Capture (review round 4)
+
+- **Source/Trigger**: Launch-recovery fix, review round 4 (manager's rulings 1-5, 19:02 UTC, and the reviewer's additions).
+- **Pages created**: —
+- **Pages updated**: `concepts/workflow-recovery.md` (fencing, `MaxRecoveryAttempts`, overflow pitfall, sources), `concepts/queue-dequeue-flow.md` (phase 2, `isDequeuedRequest`, sources). `index.md` unchanged: no page added, its dates are current.
+- **Notes**:
+  - **Flat key match**: SQLite's claim matches the registered keys through `json_each` of one JSON parameter; one `OR` per key hit SQLite's expression depth (1,000) at 1,000 registered workflows. Postgres keeps `unnest` of three arrays.
+  - **A flagged start decides before any write**: with a `QueueName`, or on a row that does not exist yet, the flags are dropped; an existing row in a serialization the executor does not read is refused before the init. A refusal leaves no token, so a compatible executor takes the row without a restart.
+  - **The init keeps only what it took**: its update on an existing row stays only when it installed this call's token; any other row (held or ended) is rolled back, attempts and executor too. Its dead-letter mark is under its token, and it throws only when the mark took.
+  - **Bounded attempts**: `MaxRecoveryAttempts` ≤ 2,147,483,645 (`RecoveryAttemptCount.MaxSettableLimit`), checked by `RegisteredWorkflow` (attribute or direct). Every increment stops at `int.MaxValue`; every read goes through `long` and `RecoveryAttemptCount.FromStored`.
+  - **The wait's limit is unknown**: the row does not store it, and attempts − 2 (Java's `awaitWorkflowResult`) is wrong when a recovery took a claim back before its start check. `DbosMaxRecoveryAttemptsExceededException` gained `IsMaxRetriesKnown` and `UnknownMaxRetries` (-1); the dispatch keeps its known limit.
+
+### 2026-12-10 — Port Decision Capture (review round 5)
+
+- **Source/Trigger**: Launch-recovery fix, review round 5 (manager's rulings 1-4, 19:35 UTC).
+- **Pages created**: —
+- **Pages updated**: `concepts/workflow-recovery.md` (`MaxRecoveryAttempts`, new pitfall on NULL and 64-bit counts, sources), `concepts/queue-dequeue-flow.md` (phase 2, sources). `index.md` unchanged: no page added, its dates are current.
+- **Notes**:
+  - **NULL-safe, compare-first increment**: `recovery_attempts` is nullable in both schemas. `LEAST(NULL + 1, cap)` gave the cap on Postgres (a dead-letter on the first claim), `MIN(NULL + 1, cap)` kept NULL on SQLite, and `+ 1` on a stored `BIGINT` maximum threw 22003 on Postgres, rolling back the whole poll. All four counter writes (both claims, both init DAOs) now use `RecoveryAttemptCount.IncrementedSql`: NULL counts as 0, and a count at or past the cap becomes the cap with nothing added.
+  - **A later start reports the limit as unknown**: a start that finds the row dead-lettered already (plain or stale flagged) throws with `IsMaxRetriesKnown` false, as the wait does; only the write that dead-letters reports its limit.

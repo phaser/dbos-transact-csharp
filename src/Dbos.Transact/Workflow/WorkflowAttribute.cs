@@ -12,7 +12,9 @@ public sealed class WorkflowAttribute : Attribute
 
     /// <summary>
     /// Maximum number of recovery attempts before the workflow is moved to the dead-letter queue.
-    /// -1 means use the executor default (<see cref="Constants.DefaultMaxRecoveryAttempts"/>).
+    /// -1 means use the executor default (<see cref="Constants.DefaultMaxRecoveryAttempts"/>). At most
+    /// <see cref="Database.RecoveryAttemptCount.MaxSettableLimit"/> (2,147,483,645): registering a workflow with a
+    /// larger value throws <see cref="ArgumentOutOfRangeException"/>.
     /// </summary>
     public int MaxRecoveryAttempts { get; set; } = -1;
 

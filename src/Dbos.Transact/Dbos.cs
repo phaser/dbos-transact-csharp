@@ -125,53 +125,99 @@ public sealed class Dbos : IAsyncDisposable
     // ── Lifecycle ─────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Launches DBOS: runs migrations (if enabled), opens the system database, starts the
-    /// executor, queue service, and scheduler service, and notifies lifecycle listeners.
-    /// Idempotent — a second call is a no-op.
+    /// Launches DBOS: runs migrations (if enabled), opens the system database, starts the executor, returns the
+    /// workflows this executor left <c>PENDING</c> when its previous process stopped to their queues (not with a
+    /// Conductor key), starts the admin server, notifies lifecycle listeners, then starts the queue and scheduler
+    /// services. Recovery runs no workflow body itself: a recovered workflow runs once the queue service claims it,
+    /// with the runtime already usable. Nothing admits a body automatically before every listener has returned, so a
+    /// listener must not wait for work on this instance's queues. A launch that fails, a lifecycle listener that throws
+    /// included, tells the listeners already notified that DBOS shuts down, stops what it had started, rethrows, and
+    /// can be retried. Idempotent — a second call is a no-op.
     /// </summary>
     public async Task LaunchAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_launched) return;
 
-        _serializer = _options.Serializer ?? DbosJsonSerializer.Instance;
-
-        if (_options.Migrate && _migrationRunner is not null)
-            await _migrationRunner(_options, ct).ConfigureAwait(false);
-
-        _systemDatabase = _systemDatabaseFactory(_serializer);
-        await _systemDatabase.StartAsync(ct).ConfigureAwait(false);
-
-        // Register all queues (including user-registered ones) into a fresh executor.
-        _executor = new DbosExecutor(
-            _systemDatabase,
-            _serializer,
-            executorId: _options.ExecutorId,
-            appVersion: _options.AppVersion,
-            appId: null,
-            queueRegistry: _queueRegistry);
-
-        foreach (var rw in _workflowRegistry.GetWorkflowSnapshot().Values)
-            _executor.RegisterWorkflow(rw);
-
-        _queueService = new QueueService(_executor, _systemDatabase);
-        _queueService.Start(_queueRegistry.GetSnapshot(), _options.ListenQueues);
-
-        _schedulerService = new SchedulerService(_executor, _systemDatabase, _options.SchedulerPollingInterval);
-        _schedulerService.Start();
-
-        if (_options.AdminServer)
+        var notified = new List<IDbosLifecycleListener>();
+        try
         {
-            _adminServer = new AdminServer(_options.AdminServerPort, _executor, _systemDatabase);
-            _adminServer.Start();
+            _serializer = _options.Serializer ?? DbosJsonSerializer.Instance;
+
+            if (_options.Migrate && _migrationRunner is not null)
+                await _migrationRunner(_options, ct).ConfigureAwait(false);
+
+            _systemDatabase = _systemDatabaseFactory(_serializer);
+            await _systemDatabase.StartAsync(ct).ConfigureAwait(false);
+
+            // Register all queues (including user-registered ones) into a fresh executor.
+            _executor = new DbosExecutor(
+                _systemDatabase,
+                _serializer,
+                executorId: _options.ExecutorId,
+                appVersion: _options.AppVersion,
+                appId: null,
+                queueRegistry: _queueRegistry);
+
+            foreach (var rw in _workflowRegistry.GetWorkflowSnapshot().Values)
+                _executor.RegisterWorkflow(rw);
+
+            // Return what this executor was running when its previous process stopped to its queue (the internal
+            // queue for a workflow started directly), in one statement and only for this application version. This
+            // runs before the queue service starts, so a workflow the application starts right after launch is never
+            // mistaken for an abandoned one (it is PENDING under the same executor ID too). With a Conductor key, the
+            // Conductor decides which executors are gone and requests the recovery itself.
+            if (_options.ConductorKey is null)
+                await _executor.RecoverPendingWorkflowsAsync([_executor.ExecutorId], _options.AppVersion, ct).ConfigureAwait(false);
+
+            if (_options.AdminServer)
+            {
+                _adminServer = new AdminServer(_options.AdminServerPort, _executor, _systemDatabase);
+                _adminServer.Start();
+            }
+
+            // Usable from here on: the listeners below, and the workflow bodies the services start, may call this
+            // instance.
+            _launched = true;
+
+            // The listeners run before any worker that admits a workflow body (queue service, scheduler) starts. A
+            // listener that throws fails the launch like any other step, with no body admitted by this launch: what
+            // started is stopped, and the launch can be retried. The listeners told of this launch are told of its end
+            // first. A workflow a listener starts itself is its own: a failed launch does not undo it.
+            IDbosLifecycleListener[] snapshot;
+            lock (_gate) { snapshot = [.. _lifecycleListeners]; }
+            foreach (var l in snapshot)
+            {
+                l.DbosLaunched();
+                notified.Add(l);
+            }
+
+            BeforeWorkersStart?.Invoke();
+
+            _queueService = new QueueService(_executor, _systemDatabase);
+            _queueService.Start(_queueRegistry.GetSnapshot(), _options.ListenQueues);
+
+            _schedulerService = new SchedulerService(_executor, _systemDatabase, _options.SchedulerPollingInterval);
+            _schedulerService.Start();
         }
-
-        _launched = true;
-
-        IDbosLifecycleListener[] snapshot;
-        lock (_gate) { snapshot = [.. _lifecycleListeners]; }
-        foreach (var l in snapshot) l.DbosLaunched();
+        catch
+        {
+            foreach (var l in notified)
+            {
+                try { l.DbosShutDown(); } catch { /* best-effort, as at shutdown; the launch's own error is thrown */ }
+            }
+            _launched = false;
+            await StopServicesAsync().ConfigureAwait(false);
+            throw;
+        }
     }
+
+    /// <summary>
+    /// Test seam: runs in <see cref="LaunchAsync" /> after the lifecycle listeners and right before the queue and
+    /// scheduler services start, the first point where a workflow body may be admitted automatically. Shows what such a
+    /// body finds (the instance launched, the admin server up, the listeners told).
+    /// </summary>
+    internal Action? BeforeWorkersStart { get; set; }
 
     /// <summary>Shuts DBOS down: stops services, disposes the executor and system database.</summary>
     public async Task ShutdownAsync()
@@ -185,6 +231,14 @@ public sealed class Dbos : IAsyncDisposable
             try { l.DbosShutDown(); } catch { /* best-effort */ }
         }
 
+        await StopServicesAsync().ConfigureAwait(false);
+
+        _launched = false;
+    }
+
+    // Stops and drops whatever services have been started, newest first. Shared by shutdown and a failed launch.
+    private async Task StopServicesAsync()
+    {
         if (_adminServer is not null)
         {
             await _adminServer.DisposeAsync().ConfigureAwait(false);
@@ -214,8 +268,6 @@ public sealed class Dbos : IAsyncDisposable
             await _systemDatabase.DisposeAsync().ConfigureAwait(false);
             _systemDatabase = null;
         }
-
-        _launched = false;
     }
 
     public async ValueTask DisposeAsync()

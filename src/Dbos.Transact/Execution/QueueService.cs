@@ -1,4 +1,5 @@
 using Dbos.Transact.Database;
+using Dbos.Transact.Exceptions;
 using Dbos.Transact.Workflow;
 
 namespace Dbos.Transact.Execution;
@@ -37,8 +38,9 @@ public sealed class QueueService : IAsyncDisposable
     /// <summary>
     /// Starts background poller tasks for each queue in <paramref name="queues"/> that is
     /// also in <paramref name="listenQueues"/> (or if <paramref name="listenQueues"/> is empty,
-    /// for all queues). Also starts the delayed-workflow transition timer.
-    /// Port of Java's <c>start</c>.
+    /// for all queues), and always for the internal queue, which carries recovered workflows. Also starts the
+    /// delayed-workflow transition timer.
+    /// Port of Java's <c>start</c> and <c>isListening</c>.
     /// </summary>
     public void Start(IReadOnlyCollection<Queue> queues, IReadOnlySet<string> listenQueues)
     {
@@ -49,7 +51,9 @@ public sealed class QueueService : IAsyncDisposable
 
         foreach (var queue in queues)
         {
-            var listening = listenQueues.Count == 0 || listenQueues.Contains(queue.Name);
+            var listening = queue.Name == Constants.DbosInternalQueue
+                || listenQueues.Count == 0
+                || listenQueues.Contains(queue.Name);
             if (!listening)
                 continue;
 
@@ -118,17 +122,28 @@ public sealed class QueueService : IAsyncDisposable
 
     private async Task ProcessPartitionAsync(Queue queue, string? partition, CancellationToken ct)
     {
+        // Claims only workflows of this executor's application version (or of none), as Java's QueueService: a
+        // recovered workflow keeps its version, and runs only on an executor of that version. And only workflows
+        // registered here, recorded in a serialization this executor reads: another row stays ENQUEUED, takes no
+        // concurrency slot, and waits for an executor that can run it. The claim installs this poll's owner token, and
+        // each start runs only under it, as Java's.
+        var claimToken = Guid.NewGuid().ToString();
         var workflowIds = await _db.GetAndStartQueuedWorkflowsAsync(
-            queue, _executor.ExecutorId, appVersion: null, partition, ct).ConfigureAwait(false);
+            queue, _executor.ExecutorId, _executor.LatestApplicationVersion, partition,
+            claimToken, _executor.RegisteredWorkflowKeys, _executor.KnownSerializations, ct).ConfigureAwait(false);
 
         foreach (var id in workflowIds)
         {
             try
             {
-                await _executor.ExecuteWorkflowByIdAsync(
-                    id, isRecoveryRequest: false, isDequeuedRequest: true, ct).ConfigureAwait(false);
+                await _executor.ExecuteClaimedWorkflowAsync(id, claimToken, ct).ConfigureAwait(false);
             }
-            catch (Exception) { /* logged by executor; continue processing remaining ids */ }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                // The start was refused by the database: dead-lettered (recorded on the row), no longer owned
+                // (cancelled or claimed again since; the new state stands), or a transient error (the row stays PENDING
+                // under this executor and its next recovery re-enqueues it). The others go on.
+            }
         }
     }
 

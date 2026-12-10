@@ -100,6 +100,110 @@ services.AddDbosWorkflow<IMyWorkflow, MyWorkflow>();
 
 For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csharp-programming-guide.md).
 
+### Recovery after a restart
+
+`LaunchAsync` resumes the workflows that this executor left `PENDING` when its previous process stopped.
+
+- **A stable, unique `ExecutorId`.** Launch finds those workflows by executor ID. The default ID is random for each
+  process, so with the default a restarted process recovers nothing at launch. Give each process an ID that survives
+  its restarts and that no other live process uses. Two live processes with one ID are a misconfiguration: DBOS still
+  lets only one execution of a workflow record its progress, and the other one stops at its next checkpoint.
+- **Through a queue.** Launch runs no workflow itself. It returns each recovered workflow to its queue, or to the
+  internal queue `_dbos_internal_queue` when the workflow was started directly, and the workflow runs when a queue
+  service claims it, after launch returns. Every process polls the internal queue, also when `ListenQueues` names
+  other queues. The claim gives the workflow an owner token in the same statement, and only the execution that holds
+  that token starts it and records its progress.
+- **Only what the process can run is claimed.** A queue service claims only the workflows its process has registered
+  (name, class and instance, each compared on its own) and that were recorded in a serialization it reads (its own,
+  `portable_json` or `csharp_stj`). Any other workflow stays `ENQUEUED`, keeps its attempts, takes no concurrency
+  slot and waits for a process that can run it; it never fails for that, and nothing is written in a format other
+  than its own. A claimed workflow whose inputs cannot be read in its known serialization (values that do not decode,
+  do not fit the parameters, or a null for a parameter that takes none, such as an `int`) fails alone with that cause
+  as its error.
+- **The version rule.** Launch recovers only the workflows of its own `AppVersion`; with no `AppVersion` set, it
+  recovers its workflows of every version. The admin server's `/dbos-workflow-recovery` and the Conductor recover
+  every version. A queue service claims only workflows of its own version (or of none), so a workflow recovered for
+  another version waits for an executor of that version.
+- **The Conductor rule.** With a `ConductorKey`, launch skips its own recovery: the Conductor decides which executors
+  are gone and requests their recovery. `LaunchAsync` does not start a Conductor.
+- **What a checkpoint recovers.** A recovered workflow runs again from the start with the inputs recorded when it
+  started. Each step whose result (output or error) was recorded returns that result without running again, a step
+  that returned null included; a step that was running when the process stopped runs again, so steps run at least
+  once. Each claim counts an attempt: past `MaxRecoveryAttempts` + 1 attempts (default 100) the workflow is marked
+  `MAX_RECOVERY_ATTEMPTS_EXCEEDED` and keeps its queue.
+  - `MaxRecoveryAttempts` is at most 2,147,483,645 (`int.MaxValue` − 2), so that the first exhausted count,
+    `MaxRecoveryAttempts` + 2, is still an `int`. A larger value throws `ArgumentOutOfRangeException` when the workflow
+    is registered. The stored count stops at `int.MaxValue`; a count stored as NULL counts as 0.
+  - The execution that marks the workflow throws `DbosMaxRecoveryAttemptsExceededException` with the limit in
+    `MaxRetries`. A caller that finds the workflow marked already (one that waits for its result, or a later start)
+    gets one whose limit is unknown, because the workflow's row does not store it: `IsMaxRetriesKnown` is false and
+    `MaxRetries` is -1 (`UnknownMaxRetries`).
+- **The public flags take over nothing.** `DbosExecutor.StartWorkflowAsync(..., isDequeuedRequest: true)` and
+  `ExecuteWorkflowByIdAsync` with either flag run a `PENDING` workflow only when it holds no owner token (a resumed
+  one, say). A workflow that a claim or another start holds, or that has ended, is left as it is: no body, no attempt,
+  no change of executor, and the handle waits for its result. A start that would not run the workflow takes nothing:
+  with a `QueueName` the flag has no effect, and a workflow in a serialization the process does not read throws
+  `DbosUnknownSerializationException` before anything is written.
+- **A result in an unknown serialization.** Waiting for a workflow that finished in a serialization the caller does not
+  know throws `DbosUnknownSerializationException`; the caller's serializer never decodes it in its place.
+- **Serialization.** A workflow keeps the serialization recorded with it. A process whose serializer differs (a
+  `csharp_stj` process running a `portable_json` workflow another runtime started) reads each checkpoint with the
+  serialization recorded beside it, and writes the new step results and the outcome in the workflow's serialization.
+- **Cancel.** Cancelling a workflow also takes its owner token away. An execution still running it records nothing
+  more: no step result, no output, no error. A write under a token needs the workflow `PENDING` under that token.
+- **Lifecycle listeners.** `DbosLaunched` runs once the instance is launched and the admin server listens, and before
+  the workers start (the queue and scheduler services), so no workflow body is admitted automatically before every
+  listener has returned. A listener that throws fails the launch: the listeners already told of the launch are told
+  `DbosShutDown`, what the launch started is stopped, `IsLaunched` stays false, the error is rethrown, and
+  `LaunchAsync` can be called again.
+  - A listener must not wait for work on this instance's queues: the workers start only after it returns.
+  - A listener's own starts are not undone when the launch fails. A failed launch neither cancels a listener's own
+    start nor revokes its token, so that run may still finish `SUCCESS` or `ERROR` before the retry. Only a row still
+    `PENDING` when recovery runs is re-enqueued, and that recovery fences the old run's later writes.
+- **Known limit.** Only step results and the workflow's output or error are fenced: an execution that has lost its
+  workflow to a newer one cannot record them. Streams, events, messages it sends and child workflows it starts are not
+  fenced yet, so a stale execution can still write those until its next step or its end.
+
+### Provider API changed (v0.2.0)
+
+The system-database provider API (the abstract DAO classes a database dialect implements) changed in this release.
+The two dialects in this repository implement the new members; a dialect outside it must add them:
+
+- `WorkflowDao.GetWorkflowClaimAsync(workflowId, ct)` (new), returning the new `WorkflowClaim` record.
+- `WorkflowDao.DeadLetterOwnedWorkflowAsync(workflowId, ownerXid, ct)` and
+  `WorkflowDao.CancelOwnedWorkflowAsync(workflowId, ownerXid, ct)` (new).
+- `WorkflowDao.RecordWorkflowOutputAsync` and `WorkflowDao.RecordWorkflowErrorAsync` take an `ownerXid`, and with one
+  must write only while the row is `PENDING` under it, else throw `DbosWorkflowOwnershipLostException`.
+- `WorkflowDao.CancelWorkflowsAsync` must clear the owner token (`owner_xid`) of the rows it cancels.
+- `WorkflowDao.InitWorkflowStatusAsync` (same signature) must install a new owner token for the execution it admits and
+  return it in the new `WorkflowInitResult.OwnerXid`. With the recovery or dequeue flag it takes an existing `PENDING`
+  row only when the row holds no owner token (installing one and counting one attempt). It changes no other existing
+  row: one that holds a token, or that has ended, keeps its status, token, executor and attempts, and the result does
+  not execute. Its cutoff, attempts > `maxRetries` + 1, must not overflow for `int.MaxValue`, and it throws
+  `DbosMaxRecoveryAttemptsExceededException` only when its own dead-letter write took.
+- Every attempt count a dialect writes stops at `int.MaxValue` (`RecoveryAttemptCount.MaxStored`), and every count it
+  reads is read as a 64-bit value and mapped with `RecoveryAttemptCount.FromStored` (new), so a count another writer
+  stored past `int.MaxValue` reads back as `int.MaxValue`. A write that counts an attempt uses
+  `RecoveryAttemptCount.IncrementedSql` (new): a NULL count counts as 0, and the cap is compared before the addition,
+  so a stored 64-bit maximum does not overflow.
+- `StepsDao.RecordStepResultTxnAsync` takes an `ownerXid`, with the same rule as the outcome writes.
+- `StepsDao.CheckStepExecutionTxnAsync` returns `StepResult?`: null when the step was not recorded, and a result with
+  neither output nor error for a step that returned null (it used to return an empty `StepResult` for both).
+- `QueuesDao.GetAndStartQueuedWorkflowsAsync` takes an `ownerXid`, the registered workflows as `WorkflowKey`s (new
+  record: name, class and instance) and the serializations the process reads: the claim installs the token and counts
+  the attempt in the statement that takes the row, guarded by `ENQUEUED`, and, before its limit, takes only rows whose
+  `name`, `class_name` and `config_name` each equal one key's (all rows when the keys are null) and whose
+  `serialization` is null or one of the names (any when they are null). It matches the keys as one set (a JSON or
+  array parameter), not one condition per key: a process can register more than 1,000 workflows, past SQLite's
+  expression depth.
+- `QueuesDao.ReenqueueForRecoveryAsync(executorIds, appVersion, recoveryQueueName, ct)` (new).
+
+`SystemDatabase` changed with them: `GetAndStartQueuedWorkflowsAsync` takes the token, the keys and the
+serializations, `CheckStepExecutionAsync` returns `StepResult?`, and `StartClaimedWorkflowAsync`,
+`CancelOwnedWorkflowAsync`, `ReenqueueForRecoveryAsync` and the token-taking overloads of `RecordWorkflowOutputAsync`,
+`RecordWorkflowErrorAsync` and `RecordStepResultAsync` are new. `AwaitWorkflowResultAsync` ends on
+`MAX_RECOVERY_ATTEMPTS_EXCEEDED` (with the limit unknown) and refuses a serialization it does not know.
+
 ## Packages
 
 | NuGet | Role |

@@ -22,7 +22,7 @@ public sealed class PostgresStepsDao : StepsDao
         _schemaPrefix = string.IsNullOrEmpty(schema) ? string.Empty : $"\"{schema}\".";
     }
 
-    public override async Task<StepResult> CheckStepExecutionTxnAsync(
+    public override async Task<StepResult?> CheckStepExecutionTxnAsync(
         IDbConnection connection,
         string workflowId,
         int functionId,
@@ -54,7 +54,7 @@ public sealed class PostgresStepsDao : StepsDao
             new CommandDefinition(outputSql, new { WorkflowId = workflowId, FunctionId = functionId }, cancellationToken: ct));
 
         if (row is null)
-            return new StepResult(workflowId, functionId, functionName);
+            return null; // not recorded yet
 
         if (!string.Equals(functionName, row.FunctionName, StringComparison.Ordinal))
             throw new DbosUnexpectedStepException(workflowId, functionId, functionName, row.FunctionName ?? string.Empty);
@@ -68,17 +68,26 @@ public sealed class PostgresStepsDao : StepsDao
         StepResult result,
         long startTimeEpochMs,
         long endTimeEpochMs,
+        string? ownerXid,
         CancellationToken ct = default)
     {
+        // One statement. FOR NO KEY UPDATE waits for a concurrent claim of the workflow row to commit and then reads
+        // the owner it installed, so the check and the insert cannot be split by another writer (as Java's checkOwner).
         var sql = $"""
+            WITH owner AS (
+                SELECT 1 FROM {_schemaPrefix}workflow_status
+                WHERE workflow_uuid = @WorkflowId AND owner_xid = @OwnerXid::text AND status = 'PENDING'
+                FOR NO KEY UPDATE
+            )
             INSERT INTO {_schemaPrefix}operation_outputs
                 (workflow_uuid, function_id, function_name, output, error, child_workflow_id, started_at_epoch_ms, completed_at_epoch_ms, serialization)
-            VALUES
-                (@WorkflowId, @FunctionId, @FunctionName, @Output, @Error, @ChildWorkflowId, @StartedAt, @CompletedAt, @Serialization)
+            SELECT
+                @WorkflowId, @FunctionId, @FunctionName, @Output, @Error, @ChildWorkflowId, @StartedAt, @CompletedAt, @Serialization
+            WHERE @OwnerXid::text IS NULL OR EXISTS (SELECT 1 FROM owner)
             ON CONFLICT (workflow_uuid, function_id) DO NOTHING
             """;
 
-        await connection.ExecuteAsync(new CommandDefinition(sql, new
+        var inserted = await connection.ExecuteAsync(new CommandDefinition(sql, new
         {
             WorkflowId = result.WorkflowId,
             FunctionId = result.StepId,
@@ -89,7 +98,19 @@ public sealed class PostgresStepsDao : StepsDao
             StartedAt = startTimeEpochMs,
             CompletedAt = endTimeEpochMs,
             Serialization = result.Serialization,
+            OwnerXid = ownerXid,
         }, cancellationToken: ct));
+
+        // Nothing inserted: the step was already recorded, or this execution no longer owns the workflow (claimed again,
+        // cancelled or finished).
+        if (inserted == 0 && ownerXid is not null)
+        {
+            var owner = await connection.QuerySingleOrDefaultAsync<string?>(new CommandDefinition(
+                $"SELECT owner_xid FROM {_schemaPrefix}workflow_status WHERE workflow_uuid = @WorkflowId AND status = 'PENDING'",
+                new { WorkflowId = result.WorkflowId }, cancellationToken: ct));
+            if (owner != ownerXid)
+                throw new DbosWorkflowOwnershipLostException(result.WorkflowId);
+        }
     }
 
     public override async Task<IReadOnlyList<StepInfo>> ListWorkflowStepsAsync(
