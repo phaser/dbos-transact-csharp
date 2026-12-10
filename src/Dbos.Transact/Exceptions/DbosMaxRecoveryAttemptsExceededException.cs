@@ -5,9 +5,10 @@ namespace Dbos.Transact.Exceptions;
 /// have already been made.
 /// </summary>
 /// <remarks>
-/// The execution that dead-letters a workflow knows its limit and reports it. A caller that only waits for the result
-/// of a dead-lettered workflow does not: the workflow's row does not store its limit. Then
-/// <see cref="IsMaxRetriesKnown" /> is false and <see cref="MaxRetries" /> is <see cref="UnknownMaxRetries" />.
+/// The execution that dead-letters a workflow knows its limit and reports it. A caller that finds the workflow
+/// dead-lettered already (one that waits for its result, or a later start) does not: the workflow's row does not store
+/// its limit. Then <see cref="IsMaxRetriesKnown" /> is false and <see cref="MaxRetries" /> is
+/// <see cref="UnknownMaxRetries" />.
 /// </remarks>
 public sealed class DbosMaxRecoveryAttemptsExceededException : DbosException
 {
@@ -22,7 +23,10 @@ public sealed class DbosMaxRecoveryAttemptsExceededException : DbosException
     /// </summary>
     public int MaxRetries { get; }
 
-    /// <summary>Whether <see cref="MaxRetries" /> is the workflow's limit. False for a caller that waited for its result.</summary>
+    /// <summary>
+    /// Whether <see cref="MaxRetries" /> is the workflow's limit. False for a caller that found the workflow
+    /// dead-lettered already.
+    /// </summary>
     public bool IsMaxRetriesKnown { get; }
 
     public DbosMaxRecoveryAttemptsExceededException(string workflowId, int maxRetries)

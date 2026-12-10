@@ -97,10 +97,15 @@ workflow recovered while its stale execution still runs there starts again.
   (`ArgumentOutOfRangeException`), whether it comes from the attribute or is set directly (review round 4). Every
   increment (both claims, both init DAOs) stops at `int.MaxValue`, and every read goes through `long` and
   `RecoveryAttemptCount.FromStored`, so a count stored past `int.MaxValue` (Postgres keeps a `BIGINT`) reads back as
-  `int.MaxValue`. The dispatch that dead-letters reports N. A caller waiting for the result
-  (`AwaitWorkflowResultAsync`) gets `DbosMaxRecoveryAttemptsExceededException` with the limit unknown
-  (`IsMaxRetriesKnown` false, `MaxRetries` = `UnknownMaxRetries` = -1): the row does not store N, and attempts − 2 (as
-  Java's `awaitWorkflowResult`) is wrong when a recovery took a claim back before its start check (review round 4).
+  `int.MaxValue`. The increments share one expression, `RecoveryAttemptCount.IncrementedSql`: a NULL count (the column
+  is nullable in both schemas) counts as 0, and the cap is compared before the addition (review round 5). With
+  `LEAST(x + 1, cap)` a NULL count became the cap on Postgres (dead-lettered on its first claim) and stayed NULL on
+  SQLite (never counted), and a stored `BIGINT` maximum threw 22003 on Postgres, which rolled back the whole claim,
+  healthy siblings included. The dispatch that dead-letters reports N. A caller that finds the workflow dead-lettered
+  already gets `DbosMaxRecoveryAttemptsExceededException` with the limit unknown (`IsMaxRetriesKnown` false,
+  `MaxRetries` = `UnknownMaxRetries` = -1): the row does not store N. That holds for a caller waiting for the result
+  (`AwaitWorkflowResultAsync`), where attempts − 2 (as Java's `awaitWorkflowResult`) is wrong when a recovery took a
+  claim back before its start check (review round 4), and for a later start of the row (review round 5).
 
 ## When To Use
 
@@ -143,6 +148,12 @@ workflow recovered while its stale execution still runs there starts again.
   init DAOs) now widen to `long`, so an explicit `int.MaxValue` no longer wraps. Since review round 4 a limit past
   2,147,483,645 is refused at registration: at `int.MaxValue` the exhausted count, `int.MaxValue` + 2, could not be
   read back into the `int` DTOs.
+- **A NULL or 64-bit attempt count** (review round 5): `recovery_attempts` is nullable in both schemas, and Postgres
+  keeps a `BIGINT`. `LEAST(NULL + 1, cap)` is the cap on Postgres (it ignores the NULL), so such a row was dead-lettered
+  on its first claim; SQLite's `MIN(NULL + 1, cap)` is NULL, so the row was never counted. A stored `BIGINT` maximum
+  made Postgres throw 22003 on `+ 1` before `LEAST`, which rolled back every claim of the poll. An attempt count is
+  therefore written with `RecoveryAttemptCount.IncrementedSql`: NULL counts as 0, and the cap is compared before
+  anything is added.
 - **Step retries vs workflow recovery are distinct.** Step-level retries (`[Step(RetriesAllowed = true)]`) happen
   within a single execution attempt. Workflow recovery runs the whole workflow again after a process crash.
 
@@ -167,5 +178,6 @@ clears the token and the per-row serializers come from review round 2 of the fix
 fail-closed public flags, the null step replay (Java's `StepsDAO.checkStepResult` returns null for no row), the listener
 order and the terminal wait (Java's `WorkflowDAO.awaitWorkflowResult`). Review round 4 added the init's
 keep-only-what-it-took rule, the flagged start's decision before any write, the limit bound with saturated counts, and
-the unknown limit in the wait. Also informed by DBOS-25 port notes (log entry 2026-04-29) documenting the
+the unknown limit in the wait. Review round 5 added the NULL-safe, compare-first increment and the unknown limit on a
+later start of a dead-lettered row. Also informed by DBOS-25 port notes (log entry 2026-04-29) documenting the
 `MaxRecoveryAttempts` overflow bug.

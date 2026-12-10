@@ -411,7 +411,7 @@ public sealed class PostgresWorkflowDao : WorkflowDao
                 -- Saturated: see RecoveryAttemptCount.
                 recovery_attempts = CASE
                     WHEN workflow_status.status NOT IN ('ENQUEUED', 'DELAYED')
-                    THEN LEAST(workflow_status.recovery_attempts + @IncrementAttempts, {RecoveryAttemptCount.MaxStored})
+                    THEN {RecoveryAttemptCount.IncrementedSql("workflow_status.recovery_attempts", "@IncrementAttempts")}
                     ELSE workflow_status.recovery_attempts
                 END,
                 updated_at = @Now,
@@ -508,7 +508,8 @@ public sealed class PostgresWorkflowDao : WorkflowDao
                 {
                     await tx.RollbackAsync(ct);
                     finalised = true;
-                    toThrow = new DbosMaxRecoveryAttemptsExceededException(initStatus.WorkflowId, maxRetries);
+                    // Dead-lettered earlier, by an execution whose limit the row does not store: unknown here.
+                    toThrow = new DbosMaxRecoveryAttemptsExceededException(initStatus.WorkflowId);
                 }
                 else
                 {

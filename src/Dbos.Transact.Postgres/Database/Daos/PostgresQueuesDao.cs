@@ -224,7 +224,7 @@ public sealed class PostgresQueuesDao : QueuesDao
                    application_version = @AppVersion,
                    executor_id = @ExecutorId,
                    owner_xid = @OwnerXid,
-                   recovery_attempts = LEAST(recovery_attempts + 1, {RecoveryAttemptCount.MaxStored}),
+                   recovery_attempts = {RecoveryAttemptCount.IncrementedSql("recovery_attempts", "1")},
                    started_at_epoch_ms = @Now,
                    workflow_deadline_epoch_ms = CASE
                        WHEN workflow_timeout_ms IS NOT NULL AND workflow_deadline_epoch_ms IS NULL

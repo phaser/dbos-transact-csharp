@@ -273,3 +273,12 @@ Each entry follows this format:
   - **The init keeps only what it took**: its update on an existing row stays only when it installed this call's token; any other row (held or ended) is rolled back, attempts and executor too. Its dead-letter mark is under its token, and it throws only when the mark took.
   - **Bounded attempts**: `MaxRecoveryAttempts` ≤ 2,147,483,645 (`RecoveryAttemptCount.MaxSettableLimit`), checked by `RegisteredWorkflow` (attribute or direct). Every increment stops at `int.MaxValue`; every read goes through `long` and `RecoveryAttemptCount.FromStored`.
   - **The wait's limit is unknown**: the row does not store it, and attempts − 2 (Java's `awaitWorkflowResult`) is wrong when a recovery took a claim back before its start check. `DbosMaxRecoveryAttemptsExceededException` gained `IsMaxRetriesKnown` and `UnknownMaxRetries` (-1); the dispatch keeps its known limit.
+
+### 2026-12-10 — Port Decision Capture (review round 5)
+
+- **Source/Trigger**: Launch-recovery fix, review round 5 (manager's rulings 1-4, 19:35 UTC).
+- **Pages created**: —
+- **Pages updated**: `concepts/workflow-recovery.md` (`MaxRecoveryAttempts`, new pitfall on NULL and 64-bit counts, sources), `concepts/queue-dequeue-flow.md` (phase 2, sources). `index.md` unchanged: no page added, its dates are current.
+- **Notes**:
+  - **NULL-safe, compare-first increment**: `recovery_attempts` is nullable in both schemas. `LEAST(NULL + 1, cap)` gave the cap on Postgres (a dead-letter on the first claim), `MIN(NULL + 1, cap)` kept NULL on SQLite, and `+ 1` on a stored `BIGINT` maximum threw 22003 on Postgres, rolling back the whole poll. All four counter writes (both claims, both init DAOs) now use `RecoveryAttemptCount.IncrementedSql`: NULL counts as 0, and a count at or past the cap becomes the cap with nothing added.
+  - **A later start reports the limit as unknown**: a start that finds the row dead-lettered already (plain or stale flagged) throws with `IsMaxRetriesKnown` false, as the wait does; only the write that dead-letters reports its limit.

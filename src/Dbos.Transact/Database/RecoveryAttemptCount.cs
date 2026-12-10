@@ -21,4 +21,15 @@ public static class RecoveryAttemptCount
 
     /// <summary>A stored count as the status records carry it: saturated at <see cref="MaxStored" />.</summary>
     public static int FromStored(long stored) => stored > MaxStored ? MaxStored : (int)stored;
+
+    /// <summary>
+    /// The SQL, the same in both dialects, of a stored count after an increment of 0 or 1. Every write that counts an
+    /// attempt uses it. A NULL count (the column is nullable) counts as 0. A count at or past <see cref="MaxStored" />
+    /// becomes <see cref="MaxStored" /> and nothing is added to it: the cap is compared before the addition, so a
+    /// count stored as a signed 64-bit maximum cannot overflow.
+    /// </summary>
+    /// <param name="count">The count column, qualified as the statement needs it.</param>
+    /// <param name="increment"><c>1</c>, or a parameter that is 0 or 1.</param>
+    public static string IncrementedSql(string count, string increment) =>
+        $"CASE WHEN COALESCE({count}, 0) >= {MaxStored} THEN {MaxStored} ELSE COALESCE({count}, 0) + {increment} END";
 }

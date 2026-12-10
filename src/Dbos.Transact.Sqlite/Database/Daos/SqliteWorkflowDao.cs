@@ -480,7 +480,7 @@ public sealed class SqliteWorkflowDao : WorkflowDao
                 var updateSql = $"""
                     UPDATE workflow_status
                     SET recovery_attempts = CASE
-                            WHEN status NOT IN ('ENQUEUED', 'DELAYED') THEN MIN(recovery_attempts + 1, {RecoveryAttemptCount.MaxStored})
+                            WHEN status NOT IN ('ENQUEUED', 'DELAYED') THEN {RecoveryAttemptCount.IncrementedSql("recovery_attempts", "1")}
                             ELSE recovery_attempts
                         END,
                         updated_at = @Now,
@@ -522,7 +522,8 @@ public sealed class SqliteWorkflowDao : WorkflowDao
                 tx.Rollback();
                 finalised = true;
                 if (workflowState == WorkflowState.MaxRecoveryAttemptsExceeded)
-                    toThrow = new DbosMaxRecoveryAttemptsExceededException(initStatus.WorkflowId, maxRetries);
+                    // Dead-lettered earlier, by an execution whose limit the row does not store: unknown here.
+                    toThrow = new DbosMaxRecoveryAttemptsExceededException(initStatus.WorkflowId);
                 else
                     result = new WorkflowInitResult(workflowState, row.DeadlineEpochMs, false, row.Serialization);
             }

@@ -133,10 +133,11 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   `MAX_RECOVERY_ATTEMPTS_EXCEEDED` and keeps its queue.
   - `MaxRecoveryAttempts` is at most 2,147,483,645 (`int.MaxValue` − 2), so that the first exhausted count,
     `MaxRecoveryAttempts` + 2, is still an `int`. A larger value throws `ArgumentOutOfRangeException` when the workflow
-    is registered. The stored count stops at `int.MaxValue`.
+    is registered. The stored count stops at `int.MaxValue`; a count stored as NULL counts as 0.
   - The execution that marks the workflow throws `DbosMaxRecoveryAttemptsExceededException` with the limit in
-    `MaxRetries`. A caller that waits for the workflow's result gets one whose limit is unknown, because the workflow's
-    row does not store it: `IsMaxRetriesKnown` is false and `MaxRetries` is -1 (`UnknownMaxRetries`).
+    `MaxRetries`. A caller that finds the workflow marked already (one that waits for its result, or a later start)
+    gets one whose limit is unknown, because the workflow's row does not store it: `IsMaxRetriesKnown` is false and
+    `MaxRetries` is -1 (`UnknownMaxRetries`).
 - **The public flags take over nothing.** `DbosExecutor.StartWorkflowAsync(..., isDequeuedRequest: true)` and
   `ExecuteWorkflowByIdAsync` with either flag run a `PENDING` workflow only when it holds no owner token (a resumed
   one, say). A workflow that a claim or another start holds, or that has ended, is left as it is: no body, no attempt,
@@ -182,7 +183,9 @@ The two dialects in this repository implement the new members; a dialect outside
   `DbosMaxRecoveryAttemptsExceededException` only when its own dead-letter write took.
 - Every attempt count a dialect writes stops at `int.MaxValue` (`RecoveryAttemptCount.MaxStored`), and every count it
   reads is read as a 64-bit value and mapped with `RecoveryAttemptCount.FromStored` (new), so a count another writer
-  stored past `int.MaxValue` reads back as `int.MaxValue`.
+  stored past `int.MaxValue` reads back as `int.MaxValue`. A write that counts an attempt uses
+  `RecoveryAttemptCount.IncrementedSql` (new): a NULL count counts as 0, and the cap is compared before the addition,
+  so a stored 64-bit maximum does not overflow.
 - `StepsDao.RecordStepResultTxnAsync` takes an `ownerXid`, with the same rule as the outcome writes.
 - `StepsDao.CheckStepExecutionTxnAsync` returns `StepResult?`: null when the step was not recorded, and a result with
   neither output nor error for a step that returned null (it used to return an empty `StepResult` for both).
