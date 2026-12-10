@@ -10,6 +10,20 @@ public class DbosMaxRecoveryAttemptsExceededExceptionTests
         var ex = new DbosMaxRecoveryAttemptsExceededException("wf-1", 5);
         Assert.Equal("wf-1", ex.WorkflowId);
         Assert.Equal(5, ex.MaxRetries);
+        Assert.True(ex.IsMaxRetriesKnown);
+    }
+
+    [Fact]
+    public void Constructor_WithoutALimit_SaysTheLimitIsUnknown()
+    {
+        var ex = new DbosMaxRecoveryAttemptsExceededException("wf-1");
+        Assert.Equal("wf-1", ex.WorkflowId);
+        Assert.False(ex.IsMaxRetriesKnown);
+        Assert.Equal(DbosMaxRecoveryAttemptsExceededException.UnknownMaxRetries, ex.MaxRetries);
+        Assert.Equal(-1, DbosMaxRecoveryAttemptsExceededException.UnknownMaxRetries);
+        Assert.Equal(
+            "Workflow wf-1 has been moved to the dead-letter queue after exceeding its maximum number of retries",
+            ex.Message);
     }
 
     [Fact]

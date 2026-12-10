@@ -145,8 +145,11 @@ public sealed class DbosExecutor : IAsyncDisposable
     /// Counts the start as a dequeue: it may take an existing PENDING workflow that holds no owner token (a resumed or
     /// a legacy row), and counts an attempt when it does. It never takes over a claimed or running execution: on a
     /// PENDING workflow that holds a token it runs no body, counts no attempt, and returns a handle that waits for that
-    /// execution's result, as a plain start of a workflow already in progress does. The queue service does not use
-    /// it: its claim gives the token itself.
+    /// execution's result, as a plain start of a workflow already in progress does. A start that would not run what it
+    /// takes takes nothing: with a <see cref="StartWorkflowOptions.QueueName" /> the flag is ignored (the queue runs the
+    /// workflow), and an existing workflow in a serialization this executor does not know throws
+    /// <see cref="DbosUnknownSerializationException" /> before anything is written. The queue service does not use it:
+    /// its claim gives the token itself.
     /// </param>
     public Task<WorkflowHandle<T>> StartWorkflowAsync<T>(
         RegisteredWorkflow workflow,
@@ -205,6 +208,24 @@ public sealed class DbosExecutor : IAsyncDisposable
         var maxRetries = workflow.MaxRecoveryAttempts > 0
             ? workflow.MaxRecoveryAttempts
             : Constants.DefaultMaxRecoveryAttempts;
+
+        // A recovery or dequeue start may take an existing row (one that holds no owner token). It decides here, before
+        // any write, that it will run what it takes, so a refusal writes nothing (no token, no attempt, no executor
+        // move) and leaves the row to a start that can run it. The flags matter only for an existing row this call
+        // runs: a start given a queue never runs the body here (the queue does), and a row that does not exist yet is
+        // inserted under this call's token flagged or not, so both go on as plain starts (a row someone writes in
+        // between is then never taken). An existing row in a serialization this executor cannot read is refused; a
+        // row's serialization never changes once written.
+        if (isDequeuedRequest || isRecoveryRequest)
+        {
+            var existing = opts.QueueName is null
+                ? await _db.GetWorkflowClaimAsync(workflowId, ct).ConfigureAwait(false)
+                : null;
+            if (existing is null)
+                (isDequeuedRequest, isRecoveryRequest) = (false, false);
+            else if (DbosSerializers.Named(existing.Serialization, _serializer) is null)
+                throw new DbosUnknownSerializationException(workflowId, existing.Serialization!);
+        }
 
         var initResult = await _db.InitWorkflowStatusAsync(
             initStatus, maxRetries, isRecoveryRequest: isRecoveryRequest, isDequeuedRequest: isDequeuedRequest, ct)
@@ -289,7 +310,8 @@ public sealed class DbosExecutor : IAsyncDisposable
         WorkflowInitResult initResult)
     {
         // Never this executor's own in place of a serialization it does not know: nothing is written in a format other
-        // than the row's. (A claimed start checks it before it starts; this guards the public starts.)
+        // than the row's. (A claimed start checks it before it starts, and a flagged public start before its init, so
+        // neither takes a row it cannot run; this is the last guard.)
         var rowSerializer = DbosSerializers.Named(initResult.Serialization, _serializer)
             ?? throw new DbosUnknownSerializationException(workflowId, initResult.Serialization!);
 

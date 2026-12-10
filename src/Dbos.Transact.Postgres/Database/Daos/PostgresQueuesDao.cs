@@ -215,7 +215,8 @@ public sealed class PostgresQueuesDao : QueuesDao
         }
 
         // 4. UPDATE selected workflows to PENDING. The claim installs the owner token and counts the attempt in the
-        // same statement, so the start that follows runs only under this token (as Java's startQueuedWorkflows).
+        // same statement, so the start that follows runs only under this token (as Java's startQueuedWorkflows). The
+        // count saturates (see RecoveryAttemptCount): it is then past every cutoff a workflow may set.
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var updateSql = $"""
             UPDATE {_schemaPrefix}workflow_status
@@ -223,7 +224,7 @@ public sealed class PostgresQueuesDao : QueuesDao
                    application_version = @AppVersion,
                    executor_id = @ExecutorId,
                    owner_xid = @OwnerXid,
-                   recovery_attempts = recovery_attempts + 1,
+                   recovery_attempts = LEAST(recovery_attempts + 1, {RecoveryAttemptCount.MaxStored}),
                    started_at_epoch_ms = @Now,
                    workflow_deadline_epoch_ms = CASE
                        WHEN workflow_timeout_ms IS NOT NULL AND workflow_deadline_epoch_ms IS NULL

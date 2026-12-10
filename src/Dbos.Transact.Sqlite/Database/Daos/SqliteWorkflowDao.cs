@@ -42,7 +42,7 @@ public sealed class SqliteWorkflowDao : WorkflowDao
         public long? UpdatedAt { get; set; }
         public string? AppVersion { get; set; }
         public string? AppId { get; set; }
-        public int? RecoveryAttempts { get; set; }
+        public long? RecoveryAttempts { get; set; } // read wide: see RecoveryAttemptCount
         public string? QueueName { get; set; }
         public long? TimeoutMs { get; set; }
         public long? DeadlineEpochMs { get; set; }
@@ -73,7 +73,7 @@ public sealed class SqliteWorkflowDao : WorkflowDao
             UpdatedAt: UpdatedAt.HasValue ? DateTimeOffset.FromUnixTimeMilliseconds(UpdatedAt.Value) : null,
             AppVersion: AppVersion,
             AppId: AppId,
-            RecoveryAttempts: RecoveryAttempts,
+            RecoveryAttempts: RecoveryAttempts is { } attempts ? RecoveryAttemptCount.FromStored(attempts) : null,
             QueueName: QueueName,
             Timeout: TimeoutMs.HasValue ? TimeSpan.FromMilliseconds(TimeoutMs.Value) : null,
             Deadline: DeadlineEpochMs.HasValue ? DateTimeOffset.FromUnixTimeMilliseconds(DeadlineEpochMs.Value) : null,
@@ -191,7 +191,7 @@ public sealed class SqliteWorkflowDao : WorkflowDao
     {
         public string? Status { get; set; }
         public string? OwnerXid { get; set; }
-        public int RecoveryAttempts { get; set; }
+        public long RecoveryAttempts { get; set; } // read wide: see RecoveryAttemptCount
         public long? DeadlineEpochMs { get; set; }
         public string? Serialization { get; set; }
     }
@@ -210,8 +210,8 @@ public sealed class SqliteWorkflowDao : WorkflowDao
             new CommandDefinition(sql, new { WorkflowId = workflowId }, cancellationToken: ct));
         return row is null
             ? null
-            : new WorkflowClaim(WorkflowStateExtensions.ParseDbStatus(row.Status!), row.OwnerXid, row.RecoveryAttempts,
-                row.DeadlineEpochMs, row.Serialization);
+            : new WorkflowClaim(WorkflowStateExtensions.ParseDbStatus(row.Status!), row.OwnerXid,
+                RecoveryAttemptCount.FromStored(row.RecoveryAttempts), row.DeadlineEpochMs, row.Serialization);
     }
 
     public override async Task<bool> DeadLetterOwnedWorkflowAsync(string workflowId, string ownerXid, CancellationToken ct = default)
@@ -354,7 +354,7 @@ public sealed class SqliteWorkflowDao : WorkflowDao
 
     private sealed class InitResultRow
     {
-        public int RecoveryAttempts { get; set; }
+        public long RecoveryAttempts { get; set; } // read wide: see RecoveryAttemptCount
         public string? Status { get; set; }
         public string? WorkflowName { get; set; }
         public string? ClassName { get; set; }
@@ -470,16 +470,17 @@ public sealed class SqliteWorkflowDao : WorkflowDao
             }
 
             // If this is an existing row owned by someone else and we're here for recovery/dequeue, increment the attempt
-            // counter and, on a PENDING workflow that holds no owner token (a resumed or a legacy row), install this
-            // execution's. A PENDING row that holds a token is a claimed or running execution: it keeps its token, so
-            // the start fails closed below and rolls this update back (attempts and executor too). A recovery returns
-            // such a row to its queue first (clearing the token), and the queue's claim then takes it.
+            // counter (saturated, see RecoveryAttemptCount) and, on a PENDING workflow that holds no owner token (a
+            // resumed or a legacy row), install this execution's. The update is kept only when that token went in: on
+            // any other row (one that holds a token, a finished, cancelled or dead-lettered one) the check below rolls
+            // it back, attempts and executor too. A recovery returns a held row to its queue first (clearing the
+            // token), and the queue's claim then takes it.
             if (row.OwnerXid != ownerXid && incrementAttempts)
             {
-                const string updateSql = """
+                var updateSql = $"""
                     UPDATE workflow_status
                     SET recovery_attempts = CASE
-                            WHEN status NOT IN ('ENQUEUED', 'DELAYED') THEN recovery_attempts + 1
+                            WHEN status NOT IN ('ENQUEUED', 'DELAYED') THEN MIN(recovery_attempts + 1, {RecoveryAttemptCount.MaxStored})
                             ELSE recovery_attempts
                         END,
                         updated_at = @Now,
@@ -514,9 +515,9 @@ public sealed class SqliteWorkflowDao : WorkflowDao
 
             var workflowState = WorkflowStateExtensions.ParseDbStatus(row.Status!);
 
-            // Another execution's row: a plain start never runs it, and a recovery or dequeue start does not run a
-            // PENDING one that kept another token (it did not take it above).
-            if (row.OwnerXid != ownerXid && (!incrementAttempts || workflowState == WorkflowState.Pending))
+            // Another execution's row, whose token this call did not install: left exactly as it was. A plain start
+            // never runs it, and a recovery or dequeue start runs only a row it took above.
+            if (row.OwnerXid != ownerXid)
             {
                 tx.Rollback();
                 finalised = true;
@@ -525,21 +526,30 @@ public sealed class SqliteWorkflowDao : WorkflowDao
                 else
                     result = new WorkflowInitResult(workflowState, row.DeadlineEpochMs, false, row.Serialization);
             }
-            else if ((long)row.RecoveryAttempts > (long)maxRetries + 1) // in long: int.MaxValue + 1 would wrap
+            else if (row.RecoveryAttempts > (long)maxRetries + 1) // in long: int.MaxValue + 1 would wrap
             {
                 // Dead-lettered with its queue kept (as Java's WorkflowDAO.deadLetterWorkflows), so a resume puts it
-                // back on that queue; it has no owner any more.
+                // back on that queue; it has no owner any more. Under this call's token: the exception says the row
+                // was dead-lettered only when this write took.
                 const string markSql = """
                     UPDATE workflow_status
                     SET status = @MaxStatus, deduplication_id = NULL, started_at_epoch_ms = NULL, owner_xid = NULL
-                    WHERE workflow_uuid = @WorkflowId AND status = 'PENDING'
+                    WHERE workflow_uuid = @WorkflowId AND status = 'PENDING' AND owner_xid = @OwnerXid
                     """;
-                await connection.ExecuteAsync(new CommandDefinition(markSql,
-                    new { MaxStatus = WorkflowState.MaxRecoveryAttemptsExceeded.ToDbString(), WorkflowId = initStatus.WorkflowId },
+                var marked = await connection.ExecuteAsync(new CommandDefinition(markSql,
+                    new { MaxStatus = WorkflowState.MaxRecoveryAttemptsExceeded.ToDbString(), WorkflowId = initStatus.WorkflowId, OwnerXid = ownerXid },
                     transaction: tx, cancellationToken: ct));
-                tx.Commit();
                 finalised = true;
-                toThrow = new DbosMaxRecoveryAttemptsExceededException(initStatus.WorkflowId, maxRetries);
+                if (marked == 1)
+                {
+                    tx.Commit();
+                    toThrow = new DbosMaxRecoveryAttemptsExceededException(initStatus.WorkflowId, maxRetries);
+                }
+                else
+                {
+                    tx.Rollback();
+                    result = new WorkflowInitResult(workflowState, row.DeadlineEpochMs, false, row.Serialization);
+                }
             }
             else
             {

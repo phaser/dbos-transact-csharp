@@ -1,5 +1,6 @@
 using System.Data;
 using System.Data.Common;
+using System.Text.Json;
 using Dapper;
 using Dbos.Transact.Database;
 using Dbos.Transact.Database.Daos;
@@ -184,17 +185,19 @@ public sealed class SqliteQueuesDao : QueuesDao
         if (partitionKey is not null)
             selectSql.Append(" AND queue_partition_key = @PartitionKey");
         // Only what this executor has registered, each component compared on its own (a joined name/class/instance
-        // string is ambiguous): any other row stays ENQUEUED for an executor that can run it.
+        // string is ambiguous): any other row stays ENQUEUED for an executor that can run it. The keys travel as one
+        // JSON array of [name, class, instance] and are matched through json_each, a flat set whatever their number:
+        // one OR term per key would pass SQLite's expression depth limit (1000) and fail every poll.
         if (workflows is not null)
         {
-            var matches = workflows.Select((w, i) =>
-            {
-                selectParameters.Add($"WfName{i}", w.WorkflowName);
-                selectParameters.Add($"WfClass{i}", w.ClassName);
-                selectParameters.Add($"WfInstance{i}", w.InstanceName);
-                return $"(COALESCE(name, '') = @WfName{i} AND COALESCE(class_name, '') = @WfClass{i} AND COALESCE(config_name, '') = @WfInstance{i})";
-            });
-            selectSql.Append(" AND (").Append(string.Join(" OR ", matches)).Append(')');
+            selectParameters.Add("Workflows", JsonSerializer.Serialize(
+                workflows.Select(w => new[] { w.WorkflowName, w.ClassName, w.InstanceName })));
+            selectSql.Append(' ').Append("""
+                AND EXISTS (SELECT 1 FROM json_each(@Workflows) AS k
+                            WHERE json_extract(k.value, '$[0]') = COALESCE(name, '')
+                              AND json_extract(k.value, '$[1]') = COALESCE(class_name, '')
+                              AND json_extract(k.value, '$[2]') = COALESCE(config_name, ''))
+                """);
         }
         // Only what this executor can read: a row recorded in another serialization stays ENQUEUED for an executor
         // that knows it. A row recorded with none is read with the executor's own.
@@ -210,15 +213,16 @@ public sealed class SqliteQueuesDao : QueuesDao
             .ConfigureAwait(false)).ToList();
 
         // 4. UPDATE selected workflows to PENDING. The claim installs the owner token and counts the attempt in the
-        // same statement, so the start that follows runs only under this token (as Java's startQueuedWorkflows).
+        // same statement, so the start that follows runs only under this token (as Java's startQueuedWorkflows). The
+        // count saturates (see RecoveryAttemptCount): it is then past every cutoff a workflow may set.
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        const string updateSql = """
+        var updateSql = $"""
             UPDATE workflow_status
                SET status = @Pending,
                    application_version = @AppVersion,
                    executor_id = @ExecutorId,
                    owner_xid = @OwnerXid,
-                   recovery_attempts = recovery_attempts + 1,
+                   recovery_attempts = MIN(recovery_attempts + 1, {RecoveryAttemptCount.MaxStored}),
                    started_at_epoch_ms = @Now,
                    workflow_deadline_epoch_ms = CASE
                        WHEN workflow_timeout_ms IS NOT NULL AND workflow_deadline_epoch_ms IS NULL

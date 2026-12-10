@@ -129,13 +129,20 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
 - **What a checkpoint recovers.** A recovered workflow runs again from the start with the inputs recorded when it
   started. Each step whose result (output or error) was recorded returns that result without running again, a step
   that returned null included; a step that was running when the process stopped runs again, so steps run at least
-  once. Each claim counts an attempt: past `MaxRecoveryAttempts` + 1 attempts (default 100; `int.MaxValue` never
-  ends) the workflow is marked `MAX_RECOVERY_ATTEMPTS_EXCEEDED` and keeps its queue, and a caller that waits for its
-  result gets `DbosMaxRecoveryAttemptsExceededException`.
+  once. Each claim counts an attempt: past `MaxRecoveryAttempts` + 1 attempts (default 100) the workflow is marked
+  `MAX_RECOVERY_ATTEMPTS_EXCEEDED` and keeps its queue.
+  - `MaxRecoveryAttempts` is at most 2,147,483,645 (`int.MaxValue` − 2), so that the first exhausted count,
+    `MaxRecoveryAttempts` + 2, is still an `int`. A larger value throws `ArgumentOutOfRangeException` when the workflow
+    is registered. The stored count stops at `int.MaxValue`.
+  - The execution that marks the workflow throws `DbosMaxRecoveryAttemptsExceededException` with the limit in
+    `MaxRetries`. A caller that waits for the workflow's result gets one whose limit is unknown, because the workflow's
+    row does not store it: `IsMaxRetriesKnown` is false and `MaxRetries` is -1 (`UnknownMaxRetries`).
 - **The public flags take over nothing.** `DbosExecutor.StartWorkflowAsync(..., isDequeuedRequest: true)` and
   `ExecuteWorkflowByIdAsync` with either flag run a `PENDING` workflow only when it holds no owner token (a resumed
-  one, say). A workflow that a claim or another start holds is left as it is: no body, no attempt, and the handle
-  waits for that execution's result.
+  one, say). A workflow that a claim or another start holds, or that has ended, is left as it is: no body, no attempt,
+  no change of executor, and the handle waits for its result. A start that would not run the workflow takes nothing:
+  with a `QueueName` the flag has no effect, and a workflow in a serialization the process does not read throws
+  `DbosUnknownSerializationException` before anything is written.
 - **A result in an unknown serialization.** Waiting for a workflow that finished in a serialization the caller does not
   know throws `DbosUnknownSerializationException`; the caller's serializer never decodes it in its place.
 - **Serialization.** A workflow keeps the serialization recorded with it. A process whose serializer differs (a
@@ -169,9 +176,13 @@ The two dialects in this repository implement the new members; a dialect outside
 - `WorkflowDao.CancelWorkflowsAsync` must clear the owner token (`owner_xid`) of the rows it cancels.
 - `WorkflowDao.InitWorkflowStatusAsync` (same signature) must install a new owner token for the execution it admits and
   return it in the new `WorkflowInitResult.OwnerXid`. With the recovery or dequeue flag it takes an existing `PENDING`
-  row only when the row holds no owner token (installing one and counting one attempt); a `PENDING` row that holds a
-  token keeps its token, executor and attempts, and the result does not execute. Its cutoff,
-  attempts > `maxRetries` + 1, must not overflow for `int.MaxValue`.
+  row only when the row holds no owner token (installing one and counting one attempt). It changes no other existing
+  row: one that holds a token, or that has ended, keeps its status, token, executor and attempts, and the result does
+  not execute. Its cutoff, attempts > `maxRetries` + 1, must not overflow for `int.MaxValue`, and it throws
+  `DbosMaxRecoveryAttemptsExceededException` only when its own dead-letter write took.
+- Every attempt count a dialect writes stops at `int.MaxValue` (`RecoveryAttemptCount.MaxStored`), and every count it
+  reads is read as a 64-bit value and mapped with `RecoveryAttemptCount.FromStored` (new), so a count another writer
+  stored past `int.MaxValue` reads back as `int.MaxValue`.
 - `StepsDao.RecordStepResultTxnAsync` takes an `ownerXid`, with the same rule as the outcome writes.
 - `StepsDao.CheckStepExecutionTxnAsync` returns `StepResult?`: null when the step was not recorded, and a result with
   neither output nor error for a step that returned null (it used to return an empty `StepResult` for both).
@@ -179,14 +190,16 @@ The two dialects in this repository implement the new members; a dialect outside
   record: name, class and instance) and the serializations the process reads: the claim installs the token and counts
   the attempt in the statement that takes the row, guarded by `ENQUEUED`, and, before its limit, takes only rows whose
   `name`, `class_name` and `config_name` each equal one key's (all rows when the keys are null) and whose
-  `serialization` is null or one of the names (any when they are null).
+  `serialization` is null or one of the names (any when they are null). It matches the keys as one set (a JSON or
+  array parameter), not one condition per key: a process can register more than 1,000 workflows, past SQLite's
+  expression depth.
 - `QueuesDao.ReenqueueForRecoveryAsync(executorIds, appVersion, recoveryQueueName, ct)` (new).
 
 `SystemDatabase` changed with them: `GetAndStartQueuedWorkflowsAsync` takes the token, the keys and the
 serializations, `CheckStepExecutionAsync` returns `StepResult?`, and `StartClaimedWorkflowAsync`,
 `CancelOwnedWorkflowAsync`, `ReenqueueForRecoveryAsync` and the token-taking overloads of `RecordWorkflowOutputAsync`,
 `RecordWorkflowErrorAsync` and `RecordStepResultAsync` are new. `AwaitWorkflowResultAsync` ends on
-`MAX_RECOVERY_ATTEMPTS_EXCEEDED` and refuses a serialization it does not know.
+`MAX_RECOVERY_ATTEMPTS_EXCEEDED` (with the limit unknown) and refuses a serialization it does not know.
 
 ## Packages
 

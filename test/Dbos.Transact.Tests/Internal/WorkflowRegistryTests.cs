@@ -65,6 +65,27 @@ public class WorkflowRegistryTests
     }
 
     [Fact]
+    public void RegisterWorkflow_MaxRecoveryAttemptsAtTheBound_IsKept()
+    {
+        var registry = new WorkflowRegistry();
+        var attr = new WorkflowAttribute { MaxRecoveryAttempts = 2_147_483_645 };
+        registry.RegisterWorkflow(attr, new Plain(), GetMethod(typeof(Plain)), null);
+        Assert.Equal(2_147_483_645, Assert.Single(registry.GetWorkflowSnapshot()).Value.MaxRecoveryAttempts);
+    }
+
+    [Theory]
+    [InlineData(2_147_483_646)]
+    [InlineData(int.MaxValue)]
+    public void RegisterWorkflow_MaxRecoveryAttemptsPastTheBound_Throws(int maxRecoveryAttempts)
+    {
+        var registry = new WorkflowRegistry();
+        var attr = new WorkflowAttribute { MaxRecoveryAttempts = maxRecoveryAttempts };
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => registry.RegisterWorkflow(attr, new Plain(), GetMethod(typeof(Plain)), null));
+        Assert.Empty(registry.GetWorkflowSnapshot());
+    }
+
+    [Fact]
     public void GetWorkflowSnapshot_ReturnsRegisteredEntry()
     {
         var registry = new WorkflowRegistry();

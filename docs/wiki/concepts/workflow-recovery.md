@@ -67,7 +67,12 @@ or recovered workflow gets it from the queue's claim, in the statement that take
 A direct start gets its token from `InitWorkflowStatusAsync`. The public starts with the recovery or dequeue flag
 (`StartWorkflowAsync(isDequeuedRequest: true)`, `ExecuteWorkflowByIdAsync`) take a `PENDING` row only when it holds no
 token (a resumed one): they never replace a token, so a stale call takes no claimed or running execution over — no
-body, no attempt, executor kept. Step results and the workflow's output and error are
+body, no attempt, executor kept. The init keeps its update only when it installed this call's token; on any other
+existing row (held, `SUCCESS`, `ERROR`, `CANCELLED`, dead-lettered) it rolls back, and it throws "dead-lettered" only
+when its own mark, under its token, took (review round 4). A flagged start decides before any write that it will run
+what it takes: with a `QueueName`, or on a row that does not exist yet, the flags are dropped (a plain start), and an
+existing row in a serialization the executor does not read is refused with `DbosUnknownSerializationException` — so a
+refusal leaves no token behind and a compatible executor can take the row at once. Step results and the workflow's output and error are
 written only while the row is `PENDING` under that token; otherwise `DbosWorkflowOwnershipLostException` is thrown and
 nothing is written. A cancel clears the token, so a cancelled execution records nothing more, even after a resume. A
 stale execution (a process thought dead, or a second process with the same `ExecutorId`) therefore stops at its next
@@ -87,9 +92,15 @@ workflow recovered while its stale execution still runs there starts again.
 - **`MaxRecoveryAttempts`** — Set on `[Workflow(MaxRecoveryAttempts = N)]`. Defaults to
   `Constants.DefaultMaxRecoveryAttempts` (100, matching Java). Each claim (and each direct recovery start) counts an
   attempt; past N + 1 attempts the workflow is dead-lettered as `MAX_RECOVERY_ATTEMPTS_EXCEEDED`, under the claim's
-  token, and keeps its queue. The cutoff is computed in `long`, so `int.MaxValue` means "never" (review round 3). A
-  caller waiting for the result (`AwaitWorkflowResultAsync`) gets `DbosMaxRecoveryAttemptsExceededException`, with
-  N read back as attempts − 2, as Java's `awaitWorkflowResult`.
+  token, and keeps its queue. N is at most `RecoveryAttemptCount.MaxSettableLimit` (2,147,483,645, `int.MaxValue` − 2),
+  so the first exhausted count, N + 2, is still an `int`; `RegisteredWorkflow` refuses a larger N
+  (`ArgumentOutOfRangeException`), whether it comes from the attribute or is set directly (review round 4). Every
+  increment (both claims, both init DAOs) stops at `int.MaxValue`, and every read goes through `long` and
+  `RecoveryAttemptCount.FromStored`, so a count stored past `int.MaxValue` (Postgres keeps a `BIGINT`) reads back as
+  `int.MaxValue`. The dispatch that dead-letters reports N. A caller waiting for the result
+  (`AwaitWorkflowResultAsync`) gets `DbosMaxRecoveryAttemptsExceededException` with the limit unknown
+  (`IsMaxRetriesKnown` false, `MaxRetries` = `UnknownMaxRetries` = -1): the row does not store N, and attempts − 2 (as
+  Java's `awaitWorkflowResult`) is wrong when a recovery took a claim back before its start check (review round 4).
 
 ## When To Use
 
@@ -129,7 +140,9 @@ workflow recovered while its stale execution still runs there starts again.
 - **`MaxRecoveryAttempts` overflow bug** (default fixed in DBOS-25, the compare in review round 3): `int.MaxValue`
   made `maxRetries + 1` overflow to `int.MinValue`, dead-lettering every workflow on its first recovery attempt. The
   default is `Constants.DefaultMaxRecoveryAttempts = 100`, and the three compares (`StartClaimedWorkflowAsync`, both
-  init DAOs) now widen to `long`, so an explicit `int.MaxValue` no longer wraps.
+  init DAOs) now widen to `long`, so an explicit `int.MaxValue` no longer wraps. Since review round 4 a limit past
+  2,147,483,645 is refused at registration: at `int.MaxValue` the exhausted count, `int.MaxValue` + 2, could not be
+  read back into the `int` DTOs.
 - **Step retries vs workflow recovery are distinct.** Step-level retries (`[Step(RetriesAllowed = true)]`) happen
   within a single execution attempt. Workflow recovery runs the whole workflow again after a process crash.
 
@@ -152,5 +165,7 @@ clears the token and the per-row serializers come from review round 2 of the fix
 `QueuesDAO.startQueuedWorkflows`, `DBOSExecutor.executeWorkflowById(workflowId, ownerXid)` and
 `WorkflowDAO.cancelOwnedWorkflow`. Review round 3 added the component-wise and serialization claim filters, the
 fail-closed public flags, the null step replay (Java's `StepsDAO.checkStepResult` returns null for no row), the listener
-order and the terminal wait (Java's `WorkflowDAO.awaitWorkflowResult`). Also informed by DBOS-25 port notes (log entry
-2026-04-29) documenting the `MaxRecoveryAttempts` overflow bug.
+order and the terminal wait (Java's `WorkflowDAO.awaitWorkflowResult`). Review round 4 added the init's
+keep-only-what-it-took rule, the flagged start's decision before any write, the limit bound with saturated counts, and
+the unknown limit in the wait. Also informed by DBOS-25 port notes (log entry 2026-04-29) documenting the
+`MaxRecoveryAttempts` overflow bug.

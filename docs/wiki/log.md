@@ -261,3 +261,15 @@ Each entry follows this format:
   - **Null step result** (pre-existing on main): replay goes by the checkpoint's presence; `CheckStepExecutionTxnAsync` returns null for no row, as Java's `checkStepResult`.
   - **Listener order**: `DbosLaunched` listeners run before the queue and scheduler services start. The guarantee covers automatic admission only; a listener's own start is its own.
   - **Null for a value parameter**: a data error, not a silent 0. **`int.MaxValue` attempts**: the cutoff is computed in `long`. **Terminal wait** (pre-existing on main): a dead-lettered workflow ends the wait with `DbosMaxRecoveryAttemptsExceededException`.
+
+### 2026-12-10 — Port Decision Capture (review round 4)
+
+- **Source/Trigger**: Launch-recovery fix, review round 4 (manager's rulings 1-5, 19:02 UTC, and the reviewer's additions).
+- **Pages created**: —
+- **Pages updated**: `concepts/workflow-recovery.md` (fencing, `MaxRecoveryAttempts`, overflow pitfall, sources), `concepts/queue-dequeue-flow.md` (phase 2, `isDequeuedRequest`, sources). `index.md` unchanged: no page added, its dates are current.
+- **Notes**:
+  - **Flat key match**: SQLite's claim matches the registered keys through `json_each` of one JSON parameter; one `OR` per key hit SQLite's expression depth (1,000) at 1,000 registered workflows. Postgres keeps `unnest` of three arrays.
+  - **A flagged start decides before any write**: with a `QueueName`, or on a row that does not exist yet, the flags are dropped; an existing row in a serialization the executor does not read is refused before the init. A refusal leaves no token, so a compatible executor takes the row without a restart.
+  - **The init keeps only what it took**: its update on an existing row stays only when it installed this call's token; any other row (held or ended) is rolled back, attempts and executor too. Its dead-letter mark is under its token, and it throws only when the mark took.
+  - **Bounded attempts**: `MaxRecoveryAttempts` ≤ 2,147,483,645 (`RecoveryAttemptCount.MaxSettableLimit`), checked by `RegisteredWorkflow` (attribute or direct). Every increment stops at `int.MaxValue`; every read goes through `long` and `RecoveryAttemptCount.FromStored`.
+  - **The wait's limit is unknown**: the row does not store it, and attempts − 2 (Java's `awaitWorkflowResult`) is wrong when a recovery took a claim back before its start check. `DbosMaxRecoveryAttemptsExceededException` gained `IsMaxRetriesKnown` and `UnknownMaxRetries` (-1); the dispatch keeps its known limit.

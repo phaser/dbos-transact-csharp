@@ -133,7 +133,9 @@ public abstract class SystemDatabase : IAsyncDisposable
     /// Port of Java's <c>WorkflowDAO.awaitWorkflowResult</c>. An output or error is read with the serialization recorded
     /// on the row (<paramref name="serializer" /> for a row recorded without one); a serialization
     /// <paramref name="serializer" /> does not know throws <see cref="DbosUnknownSerializationException" />, with
-    /// nothing decoded. A dead-lettered workflow throws <see cref="DbosMaxRecoveryAttemptsExceededException" />.
+    /// nothing decoded. A dead-lettered workflow throws <see cref="DbosMaxRecoveryAttemptsExceededException" /> whose
+    /// limit is unknown (<see cref="DbosMaxRecoveryAttemptsExceededException.IsMaxRetriesKnown" /> is false): the row does
+    /// not store it.
     /// </summary>
     public async Task<T> AwaitWorkflowResultAsync<T>(string workflowId, IDbosSerializer serializer, CancellationToken ct = default)
     {
@@ -158,9 +160,9 @@ public abstract class SystemDatabase : IAsyncDisposable
                         throw new DbosAwaitedWorkflowCancelledException(workflowId);
 
                     case WorkflowState.MaxRecoveryAttemptsExceeded:
-                        // As Java: the attempt that pushed the count past maxRetries + 1 dead-lettered it, so the row
-                        // carries maxRetries + 2 attempts.
-                        throw new DbosMaxRecoveryAttemptsExceededException(workflowId, Math.Max(0, (status.RecoveryAttempts ?? 0) - 2));
+                        // The row does not store the limit, and its attempt count does not give it back (a claim that a
+                        // recovery took back before its start check counted one more), so the limit is unknown here.
+                        throw new DbosMaxRecoveryAttemptsExceededException(workflowId);
                 }
             }
 
