@@ -256,11 +256,12 @@ public sealed class PostgresWorkflowDao : WorkflowDao
             FROM {_schemaPrefix}workflow_status
             WHERE status = 'PENDING'
               AND executor_id = ANY(@ExecutorIds)
+              AND (@AppVersion::text IS NULL OR application_version = @AppVersion)
             """;
         await using var connection = _connectionFactory();
         await connection.OpenAsync(ct);
         var rows = await connection.QueryAsync<WorkflowStatusRow>(
-            new CommandDefinition(sql, new { ExecutorIds = executorIds.ToArray() }, cancellationToken: ct));
+            new CommandDefinition(sql, new { ExecutorIds = executorIds.ToArray(), AppVersion = appVersion }, cancellationToken: ct));
         return rows.Select(r => r.ToWorkflowStatus()).ToList();
     }
 

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Reflection;
 using Dbos.Transact.Context;
 using Dbos.Transact.Database;
+using Dbos.Transact.Exceptions;
 using Dbos.Transact.Internal;
 using Dbos.Transact.Json;
 using Dbos.Transact.Workflow;
@@ -92,8 +93,16 @@ public sealed class DbosExecutor : IAsyncDisposable
         foreach (var status in pending)
         {
             if (string.IsNullOrEmpty(status.WorkflowId)) continue;
-            await ExecuteWorkflowByIdAsync(status.WorkflowId, isRecoveryRequest: true, isDequeuedRequest: false, ct)
-                .ConfigureAwait(false);
+            try
+            {
+                await ExecuteWorkflowByIdAsync(status.WorkflowId, isRecoveryRequest: true, isDequeuedRequest: false, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (DbosMaxRecoveryAttemptsExceededException)
+            {
+                // The database has marked this workflow MAX_RECOVERY_ATTEMPTS_EXCEEDED. It must not stop the others.
+                continue;
+            }
             dispatched.Add(status.WorkflowId);
         }
         return dispatched;
@@ -124,6 +133,7 @@ public sealed class DbosExecutor : IAsyncDisposable
         StartWorkflowOptions? options = null,
         WorkflowInfo? parent = null,
         bool isDequeuedRequest = false,
+        bool isRecoveryRequest = false,
         CancellationToken ct = default)
     {
         var opts = options ?? new StartWorkflowOptions();
@@ -167,7 +177,7 @@ public sealed class DbosExecutor : IAsyncDisposable
             : Constants.DefaultMaxRecoveryAttempts;
 
         var initResult = await _db.InitWorkflowStatusAsync(
-            initStatus, maxRetries, isRecoveryRequest: false, isDequeuedRequest: isDequeuedRequest, ct)
+            initStatus, maxRetries, isRecoveryRequest: isRecoveryRequest, isDequeuedRequest: isDequeuedRequest, ct)
             .ConfigureAwait(false);
 
         // Queued workflows wait for the QueueService to dequeue them; don't run the body here.
@@ -260,7 +270,7 @@ public sealed class DbosExecutor : IAsyncDisposable
 
         await StartWorkflowAsync<object?>(
             workflow, inputs, opts,
-            isDequeuedRequest: isDequeuedRequest, ct: ct).ConfigureAwait(false);
+            isDequeuedRequest: isDequeuedRequest, isRecoveryRequest: isRecoveryRequest, ct: ct).ConfigureAwait(false);
     }
 
     /// <summary>

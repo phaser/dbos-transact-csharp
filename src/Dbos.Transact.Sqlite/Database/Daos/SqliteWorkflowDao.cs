@@ -240,11 +240,13 @@ public sealed class SqliteWorkflowDao : WorkflowDao
     {
         var parameters = new DynamicParameters();
         var placeholders = executorIds.Select((id, i) => { parameters.Add($"e{i}", id); return $"@e{i}"; });
+        parameters.Add("AppVersion", appVersion);
         var sql = $"""
             SELECT {WorkflowStatusColumns}
             FROM workflow_status
             WHERE status = 'PENDING'
               AND executor_id IN ({string.Join(',', placeholders)})
+              AND (@AppVersion IS NULL OR application_version = @AppVersion)
             """;
         await using var connection = _connectionFactory();
         await connection.OpenAsync(ct);

@@ -126,7 +126,8 @@ public sealed class Dbos : IAsyncDisposable
 
     /// <summary>
     /// Launches DBOS: runs migrations (if enabled), opens the system database, starts the
-    /// executor, queue service, and scheduler service, and notifies lifecycle listeners.
+    /// executor, resumes the workflows this executor left <c>PENDING</c> when its previous process stopped
+    /// (not with a Conductor key), starts the queue and scheduler services, and notifies lifecycle listeners.
     /// Idempotent — a second call is a no-op.
     /// </summary>
     public async Task LaunchAsync(CancellationToken ct = default)
@@ -153,6 +154,13 @@ public sealed class Dbos : IAsyncDisposable
 
         foreach (var rw in _workflowRegistry.GetWorkflowSnapshot().Values)
             _executor.RegisterWorkflow(rw);
+
+        // Resume what this executor was running when its previous process stopped. This runs before the queue
+        // service starts and before launch returns, so a workflow the application starts right after launch is
+        // never mistaken for an abandoned one (it is PENDING under the same executor ID too). With a Conductor
+        // key, the Conductor decides which executors are gone and requests the recovery itself.
+        if (_options.ConductorKey is null)
+            await _executor.RecoverPendingWorkflowsAsync([_executor.ExecutorId], ct).ConfigureAwait(false);
 
         _queueService = new QueueService(_executor, _systemDatabase);
         _queueService.Start(_queueRegistry.GetSnapshot(), _options.ListenQueues);
