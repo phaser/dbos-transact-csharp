@@ -5,8 +5,13 @@ on:
     tags:
       - 'v*'
 
+# Each job gets only what it needs. The build job runs the repository's code (its tests and their
+# dependencies), so it gets no id-token: it cannot mint the OIDC token that nuget.org trades for a push key.
+permissions:
+  contents: read
+
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
 
     steps:
@@ -35,11 +40,38 @@ jobs:
       - name: Pack
         run: dotnet pack -c Release --no-build -o nupkgs
 
-      - name: Push to NuGet.org
-        run: dotnet nuget push "nupkgs/*.nupkg" --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
-
       - name: Upload package artifacts
         uses: actions/upload-artifact@v4
         with:
           name: nupkgs
           path: nupkgs/
+
+  # NuGet Trusted Publishing: nuget.org trades this job's GitHub OIDC token for a short-lived push key.
+  # Only this job may mint one, and it runs no repository code: no checkout, only the packages that the
+  # build job made. The nuget.org policy names the environment "nuget", which must exist before the
+  # first run, with a deployment rule that allows tags v* only.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: nuget
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nupkgs
+          path: nupkgs
+
+      # Pinned to the commit of v1.2.0, as this step receives the token. The user is the repository
+      # variable NUGET_USER: when it is empty, this step fails ("Input required and not supplied: user")
+      # and nothing is pushed.
+      - name: NuGet login (OIDC)
+        id: login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_USER }}
+
+      - name: Push to NuGet.org
+        run: dotnet nuget push "nupkgs/*.nupkg" --api-key ${{ steps.login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate

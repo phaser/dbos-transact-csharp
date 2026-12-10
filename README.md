@@ -164,7 +164,9 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   workflow to a newer one cannot record them. Streams, events, messages it sends and child workflows it starts are not
   fenced yet, so a stale execution can still write those until its next step or its end.
 
-### Provider API changed (v0.2.0)
+### Provider API changed (v0.2.1)
+
+v0.2.0 was tagged but never published to NuGet: 0.2.1 is the first package with these changes.
 
 The system-database provider API (the abstract DAO classes a database dialect implements) changed in this release.
 The two dialects in this repository implement the new members; a dialect outside it must add them:
