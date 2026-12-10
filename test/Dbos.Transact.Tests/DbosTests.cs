@@ -1,9 +1,12 @@
 using System.Net;
 using System.Net.Sockets;
+using Dbos.Transact.Database;
 using Dbos.Transact.Execution;
 using Dbos.Transact.Migrations;
 using Dbos.Transact.Postgres;
+using Dbos.Transact.Postgres.Database;
 using Dbos.Transact.Sqlite;
+using Dbos.Transact.Sqlite.Database;
 using Dbos.Transact.Tests.Fixtures;
 using Dbos.Transact.Workflow;
 using Microsoft.Data.Sqlite;
@@ -99,6 +102,27 @@ file sealed class CountingLifecycleListener(bool throwAtFirstLaunch) : IDbosLife
     }
 
     public void DbosShutDown() => ShutDown++;
+}
+
+// Fails its first launch, after it gave any worker that admits a workflow body time to admit one: it records whether a
+// body passed the gate's first step meanwhile.
+file sealed class WatchfulFailingListener(RestartGate gate) : IDbosLifecycleListener
+{
+    public static readonly TimeSpan Watch = TimeSpan.FromSeconds(3);
+
+    public int Launched { get; private set; }
+    public bool BodyEnteredBeforeTheFailure { get; private set; }
+
+    public void DbosLaunched()
+    {
+        Launched++;
+        if (Launched > 1)
+            return;
+        BodyEnteredBeforeTheFailure = gate.Reached.Task.Wait(Watch);
+        throw new InvalidOperationException(CountingLifecycleListener.LaunchFailure);
+    }
+
+    public void DbosShutDown() { }
 }
 #pragma warning restore CA1812
 
@@ -324,25 +348,70 @@ file static class DbosTestScenarios
     }
 
     // The workers (queue and scheduler services) are the first part of a launch that may run a workflow body. When they
-    // start, the instance is launched, so a body may call it, and the admin server listens.
+    // start, the instance is launched, so a body may call it, the admin server listens, and the lifecycle listeners
+    // have been told.
     public static async Task WhenTheWorkersStartTheInstanceIsLaunchedAndTheAdminServerListens(Func<DbosBuilder> newBuilder)
     {
         var port = FreePort();
         await using var dbos = newBuilder()
             .WithOptions(o => o with { ExecutorId = NewExecutorId(), AdminServer = true, AdminServerPort = port })
             .Build();
+        var listener = new CountingLifecycleListener(throwAtFirstLaunch: false);
+        dbos.RegisterLifecycleListener(listener);
         bool? launched = null;
         bool? listening = null;
+        int? listenersTold = null;
         dbos.BeforeWorkersStart = () =>
         {
             launched = dbos.IsLaunched;
             listening = Listens(port);
+            listenersTold = listener.Launched;
         };
 
         await dbos.LaunchAsync();
 
         Assert.True(launched);
         Assert.True(listening);
+        Assert.Equal(1, listenersTold);
+    }
+
+    // The lifecycle listeners run before any worker admits a workflow body. A listener that throws fails the launch
+    // with no body admitted: the recovered workflow stays ENQUEUED with its attempts, and the retried launch runs it.
+    public static async Task AListenerThatThrowsFailsTheLaunchBeforeAnyBodyIsAdmitted(
+        Func<DbosBuilder> newBuilder, Func<SystemDatabase> observer)
+    {
+        var executorId = NewExecutorId();
+        var workflowId = await StartAndKillAsync(newBuilder(), executorId);
+
+        var gate = new RestartGate();
+        gate.Release.SetResult();
+        var (restarted, steps) = BuildRestartProcess(newBuilder(), executorId, gate);
+        await using var _ = restarted;
+        var listener = new WatchfulFailingListener(gate);
+        restarted.RegisterLifecycleListener(listener);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => restarted.LaunchAsync());
+        Assert.Equal(CountingLifecycleListener.LaunchFailure, error.Message);
+        Assert.False(listener.BodyEnteredBeforeTheFailure);
+        Assert.False(gate.Reached.Task.IsCompleted);
+        Assert.Equal(0, steps.InvocationCount);
+        // The launch's recovery returned the workflow to its queue; no claim took it.
+        await using (var db = observer())
+        {
+            var waiting = await db.GetWorkflowStatusAsync(workflowId);
+            Assert.Equal(WorkflowState.Enqueued, waiting!.Status);
+            Assert.Equal(1, waiting.RecoveryAttempts);
+            // Only the first step, recorded by the process that died.
+            Assert.Single(await db.ListWorkflowStepsAsync(workflowId, loadOutput: false, limit: null, offset: null));
+        }
+
+        await restarted.LaunchAsync();
+        Assert.Equal(7, await restarted.GetResultAsync<int>(workflowId).WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.Equal(1, steps.InvocationCount); // the second step only
+        Assert.Equal(2, listener.Launched);
+        var done = await restarted.GetWorkflowStatusAsync(workflowId);
+        Assert.Equal(WorkflowState.Success, done!.Status);
+        Assert.Equal(2, done.RecoveryAttempts); // one claim, by the retried launch
     }
 
     // With a Conductor key, the Conductor decides which executors are gone and requests their recovery. Launch starts
@@ -439,6 +508,7 @@ public sealed class PostgresDbosTests : IClassFixture<PostgresFixture>, IAsyncLi
     [Fact] public Task LaunchWithAConductorKeyLeavesRecoveryToTheConductor() => DbosTestScenarios.LaunchWithAConductorKeyLeavesRecoveryToTheConductor(NewBuilder);
     [Fact] public Task ALaunchWhoseListenerThrowsStopsWhatItStartedAndCanBeRetried() => DbosTestScenarios.ALaunchWhoseListenerThrowsStopsWhatItStartedAndCanBeRetried(NewBuilder);
     [Fact] public Task WhenTheWorkersStartTheInstanceIsLaunchedAndTheAdminServerListens() => DbosTestScenarios.WhenTheWorkersStartTheInstanceIsLaunchedAndTheAdminServerListens(NewBuilder);
+    [Fact] public Task AListenerThatThrowsFailsTheLaunchBeforeAnyBodyIsAdmitted() => DbosTestScenarios.AListenerThatThrowsFailsTheLaunchBeforeAnyBodyIsAdmitted(NewBuilder, () => new PostgresSystemDatabase(_fixture.ConnectionString, Schema));
 }
 
 // ── SQLite ────────────────────────────────────────────────────────────────────
@@ -501,4 +571,5 @@ public sealed class SqliteDbosTests : IAsyncLifetime, IDisposable
     [Fact] public Task LaunchWithAConductorKeyLeavesRecoveryToTheConductor() => DbosTestScenarios.LaunchWithAConductorKeyLeavesRecoveryToTheConductor(NewBuilder);
     [Fact] public Task ALaunchWhoseListenerThrowsStopsWhatItStartedAndCanBeRetried() => DbosTestScenarios.ALaunchWhoseListenerThrowsStopsWhatItStartedAndCanBeRetried(NewBuilder);
     [Fact] public Task WhenTheWorkersStartTheInstanceIsLaunchedAndTheAdminServerListens() => DbosTestScenarios.WhenTheWorkersStartTheInstanceIsLaunchedAndTheAdminServerListens(NewBuilder);
+    [Fact] public Task AListenerThatThrowsFailsTheLaunchBeforeAnyBodyIsAdmitted() => DbosTestScenarios.AListenerThatThrowsFailsTheLaunchBeforeAnyBodyIsAdmitted(NewBuilder, () => new SqliteSystemDatabase(_fixture.ConnectionString));
 }

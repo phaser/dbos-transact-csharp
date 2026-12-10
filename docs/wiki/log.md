@@ -248,3 +248,16 @@ Each entry follows this format:
   - **Serializers**: checkpoints are read with the serialization recorded beside them (and converted to the step's result type); step results and the outcome are written with the row's serializer.
   - **Lifecycle listener that throws**: fails the launch, which tells the listeners already notified `DbosShutDown`, stops what it started and can be retried (Java leaves services running).
   - **Provider API changed**: release v0.2.0; the README lists the changed DAO members.
+
+### 2026-12-10 — Port Decision Capture (review round 3)
+
+- **Source/Trigger**: Launch-recovery fix, review round 3 (manager's rulings 1-7 and M01, 18:13 UTC).
+- **Pages created**: —
+- **Pages updated**: `concepts/workflow-recovery.md` (launch order, fencing, `MaxRecoveryAttempts`, pitfalls, sources), `concepts/queue-dequeue-flow.md` (phase 2, key parameters, missing-registration pitfall, sources). `index.md` unchanged: no page added, its dates are current.
+- **Notes**:
+  - **Public flags fail closed**: `StartWorkflowAsync(isDequeuedRequest: true)` and `ExecuteWorkflowByIdAsync` take a `PENDING` row only when it holds no owner token; they never replace one, count no attempt and keep the executor on a held row. No new public member: the token-bearing start stays internal.
+  - **Component-wise key**: the claim matches `name`, `class_name` and `config_name` one by one (`WorkflowKey`) before its limit; the joined `name/class/instance` string let `"A/B"` + `"C"` meet `"A"` + `"B/C"`. The dispatch and `GetRegisteredWorkflow` compare the components too. The registry itself is unchanged.
+  - **Unknown serialization = local gap**: the claim takes only rows in a serialization the executor reads (or none); the dispatch throws `DbosUnknownSerializationException` and writes nothing; `AwaitWorkflowResultAsync` no longer falls back to the caller's serializer for an unknown name (null keeps the caller's default).
+  - **Null step result** (pre-existing on main): replay goes by the checkpoint's presence; `CheckStepExecutionTxnAsync` returns null for no row, as Java's `checkStepResult`.
+  - **Listener order**: `DbosLaunched` listeners run before the queue and scheduler services start. The guarantee covers automatic admission only; a listener's own start is its own.
+  - **Null for a value parameter**: a data error, not a silent 0. **`int.MaxValue` attempts**: the cutoff is computed in `long`. **Terminal wait** (pre-existing on main): a dead-lettered workflow ends the wait with `DbosMaxRecoveryAttemptsExceededException`.

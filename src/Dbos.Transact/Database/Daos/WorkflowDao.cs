@@ -10,6 +10,13 @@ namespace Dbos.Transact.Database.Daos;
 /// </summary>
 public abstract class WorkflowDao
 {
+    /// <summary>
+    /// Records a workflow's start with a new owner token, or reads the row already there. With
+    /// <paramref name="isRecoveryRequest" /> or <paramref name="isDequeuedRequest" />, an existing PENDING row that holds
+    /// no owner token is taken: this start's token is installed and one attempt counted. A PENDING row that holds a
+    /// token is never taken, whatever the flags: its token, executor and attempts stay, and the result does not
+    /// execute. The cutoff is attempts &gt; <paramref name="maxRetries" /> + 1, computed without overflow.
+    /// </summary>
     public abstract Task<WorkflowInitResult> InitWorkflowStatusAsync(
         WorkflowStatusInternal initStatus,
         int maxRetries,

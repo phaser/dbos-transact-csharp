@@ -18,7 +18,7 @@ public sealed class SqliteStepsDao : StepsDao
         _connectionFactory = connectionFactory;
     }
 
-    public override async Task<StepResult> CheckStepExecutionTxnAsync(
+    public override async Task<StepResult?> CheckStepExecutionTxnAsync(
         IDbConnection connection,
         string workflowId,
         int functionId,
@@ -42,7 +42,7 @@ public sealed class SqliteStepsDao : StepsDao
                 new { WorkflowId = workflowId, FunctionId = functionId }, cancellationToken: ct));
 
         if (row is null)
-            return new StepResult(workflowId, functionId, functionName);
+            return null; // not recorded yet
 
         if (!string.Equals(functionName, row.FunctionName, StringComparison.Ordinal))
             throw new DbosUnexpectedStepException(workflowId, functionId, functionName, row.FunctionName ?? string.Empty);

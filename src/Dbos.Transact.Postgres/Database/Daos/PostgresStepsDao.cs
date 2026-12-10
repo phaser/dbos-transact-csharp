@@ -22,7 +22,7 @@ public sealed class PostgresStepsDao : StepsDao
         _schemaPrefix = string.IsNullOrEmpty(schema) ? string.Empty : $"\"{schema}\".";
     }
 
-    public override async Task<StepResult> CheckStepExecutionTxnAsync(
+    public override async Task<StepResult?> CheckStepExecutionTxnAsync(
         IDbConnection connection,
         string workflowId,
         int functionId,
@@ -54,7 +54,7 @@ public sealed class PostgresStepsDao : StepsDao
             new CommandDefinition(outputSql, new { WorkflowId = workflowId, FunctionId = functionId }, cancellationToken: ct));
 
         if (row is null)
-            return new StepResult(workflowId, functionId, functionName);
+            return null; // not recorded yet
 
         if (!string.Equals(functionName, row.FunctionName, StringComparison.Ordinal))
             throw new DbosUnexpectedStepException(workflowId, functionId, functionName, row.FunctionName ?? string.Empty);

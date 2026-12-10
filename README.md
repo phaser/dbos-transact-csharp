@@ -113,10 +113,13 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   service claims it, after launch returns. Every process polls the internal queue, also when `ListenQueues` names
   other queues. The claim gives the workflow an owner token in the same statement, and only the execution that holds
   that token starts it and records its progress.
-- **Only registered workflows are claimed.** A queue service claims only the workflows its process has registered
-  (by name, class and instance). Any other workflow stays `ENQUEUED`, takes no concurrency slot and waits for a
-  process that has it; it never fails for that. A claimed workflow whose inputs cannot be read (an unknown
-  serialization, values that do not decode or do not fit the parameters) fails alone with that cause as its error.
+- **Only what the process can run is claimed.** A queue service claims only the workflows its process has registered
+  (name, class and instance, each compared on its own) and that were recorded in a serialization it reads (its own,
+  `portable_json` or `csharp_stj`). Any other workflow stays `ENQUEUED`, keeps its attempts, takes no concurrency
+  slot and waits for a process that can run it; it never fails for that, and nothing is written in a format other
+  than its own. A claimed workflow whose inputs cannot be read in its known serialization (values that do not decode,
+  do not fit the parameters, or a null for a parameter that takes none, such as an `int`) fails alone with that cause
+  as its error.
 - **The version rule.** Launch recovers only the workflows of its own `AppVersion`; with no `AppVersion` set, it
   recovers its workflows of every version. The admin server's `/dbos-workflow-recovery` and the Conductor recover
   every version. A queue service claims only workflows of its own version (or of none), so a workflow recovered for
@@ -124,18 +127,31 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
 - **The Conductor rule.** With a `ConductorKey`, launch skips its own recovery: the Conductor decides which executors
   are gone and requests their recovery. `LaunchAsync` does not start a Conductor.
 - **What a checkpoint recovers.** A recovered workflow runs again from the start with the inputs recorded when it
-  started. Each step whose result (output or error) was recorded returns that result without running again; a step
-  that was running when the process stopped runs again, so steps run at least once. Each claim counts an attempt:
-  past `MaxRecoveryAttempts` + 1 attempts (default 100) the workflow is marked `MAX_RECOVERY_ATTEMPTS_EXCEEDED` and
-  keeps its queue.
+  started. Each step whose result (output or error) was recorded returns that result without running again, a step
+  that returned null included; a step that was running when the process stopped runs again, so steps run at least
+  once. Each claim counts an attempt: past `MaxRecoveryAttempts` + 1 attempts (default 100; `int.MaxValue` never
+  ends) the workflow is marked `MAX_RECOVERY_ATTEMPTS_EXCEEDED` and keeps its queue, and a caller that waits for its
+  result gets `DbosMaxRecoveryAttemptsExceededException`.
+- **The public flags take over nothing.** `DbosExecutor.StartWorkflowAsync(..., isDequeuedRequest: true)` and
+  `ExecuteWorkflowByIdAsync` with either flag run a `PENDING` workflow only when it holds no owner token (a resumed
+  one, say). A workflow that a claim or another start holds is left as it is: no body, no attempt, and the handle
+  waits for that execution's result.
+- **A result in an unknown serialization.** Waiting for a workflow that finished in a serialization the caller does not
+  know throws `DbosUnknownSerializationException`; the caller's serializer never decodes it in its place.
 - **Serialization.** A workflow keeps the serialization recorded with it. A process whose serializer differs (a
   `csharp_stj` process running a `portable_json` workflow another runtime started) reads each checkpoint with the
   serialization recorded beside it, and writes the new step results and the outcome in the workflow's serialization.
 - **Cancel.** Cancelling a workflow also takes its owner token away. An execution still running it records nothing
   more: no step result, no output, no error. A write under a token needs the workflow `PENDING` under that token.
-- **Lifecycle listeners.** A listener that throws from `DbosLaunched` fails the launch: the listeners already told of
-  the launch are told `DbosShutDown`, what the launch started is stopped, `IsLaunched` stays false, the error is
-  rethrown, and `LaunchAsync` can be called again.
+- **Lifecycle listeners.** `DbosLaunched` runs once the instance is launched and the admin server listens, and before
+  the workers start (the queue and scheduler services), so no workflow body is admitted automatically before every
+  listener has returned. A listener that throws fails the launch: the listeners already told of the launch are told
+  `DbosShutDown`, what the launch started is stopped, `IsLaunched` stays false, the error is rethrown, and
+  `LaunchAsync` can be called again.
+  - A listener must not wait for work on this instance's queues: the workers start only after it returns.
+  - A listener's own starts are not undone when the launch fails. A failed launch neither cancels a listener's own
+    start nor revokes its token, so that run may still finish `SUCCESS` or `ERROR` before the retry. Only a row still
+    `PENDING` when recovery runs is re-enqueued, and that recovery fences the old run's later writes.
 - **Known limit.** Only step results and the workflow's output or error are fenced: an execution that has lost its
   workflow to a newer one cannot record them. Streams, events, messages it sends and child workflows it starts are not
   fenced yet, so a stale execution can still write those until its next step or its end.
@@ -152,16 +168,25 @@ The two dialects in this repository implement the new members; a dialect outside
   must write only while the row is `PENDING` under it, else throw `DbosWorkflowOwnershipLostException`.
 - `WorkflowDao.CancelWorkflowsAsync` must clear the owner token (`owner_xid`) of the rows it cancels.
 - `WorkflowDao.InitWorkflowStatusAsync` (same signature) must install a new owner token for the execution it admits and
-  return it in the new `WorkflowInitResult.OwnerXid`.
+  return it in the new `WorkflowInitResult.OwnerXid`. With the recovery or dequeue flag it takes an existing `PENDING`
+  row only when the row holds no owner token (installing one and counting one attempt); a `PENDING` row that holds a
+  token keeps its token, executor and attempts, and the result does not execute. Its cutoff,
+  attempts > `maxRetries` + 1, must not overflow for `int.MaxValue`.
 - `StepsDao.RecordStepResultTxnAsync` takes an `ownerXid`, with the same rule as the outcome writes.
-- `QueuesDao.GetAndStartQueuedWorkflowsAsync` takes an `ownerXid` and the registered workflow names: the claim
-  installs the token and counts the attempt in the statement that takes the row, guarded by `ENQUEUED`, and takes only
-  rows whose `name/class/instance` is in the names (all rows when they are null).
+- `StepsDao.CheckStepExecutionTxnAsync` returns `StepResult?`: null when the step was not recorded, and a result with
+  neither output nor error for a step that returned null (it used to return an empty `StepResult` for both).
+- `QueuesDao.GetAndStartQueuedWorkflowsAsync` takes an `ownerXid`, the registered workflows as `WorkflowKey`s (new
+  record: name, class and instance) and the serializations the process reads: the claim installs the token and counts
+  the attempt in the statement that takes the row, guarded by `ENQUEUED`, and, before its limit, takes only rows whose
+  `name`, `class_name` and `config_name` each equal one key's (all rows when the keys are null) and whose
+  `serialization` is null or one of the names (any when they are null).
 - `QueuesDao.ReenqueueForRecoveryAsync(executorIds, appVersion, recoveryQueueName, ct)` (new).
 
-`SystemDatabase` changed with them: `GetAndStartQueuedWorkflowsAsync` takes the token and the names, and
-`StartClaimedWorkflowAsync`, `CancelOwnedWorkflowAsync`, `ReenqueueForRecoveryAsync` and the token-taking overloads of
-`RecordWorkflowOutputAsync`, `RecordWorkflowErrorAsync` and `RecordStepResultAsync` are new.
+`SystemDatabase` changed with them: `GetAndStartQueuedWorkflowsAsync` takes the token, the keys and the
+serializations, `CheckStepExecutionAsync` returns `StepResult?`, and `StartClaimedWorkflowAsync`,
+`CancelOwnedWorkflowAsync`, `ReenqueueForRecoveryAsync` and the token-taking overloads of `RecordWorkflowOutputAsync`,
+`RecordWorkflowErrorAsync` and `RecordStepResultAsync` are new. `AwaitWorkflowResultAsync` ends on
+`MAX_RECOVERY_ATTEMPTS_EXCEEDED` and refuses a serialization it does not know.
 
 ## Packages
 

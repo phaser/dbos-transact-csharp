@@ -69,7 +69,35 @@ public sealed class ArgumentCoercionTests
         var point = new CoercionTestPoint(1, 2);
 
         Assert.Same(point, ArgumentCoercion.CoerceValue(point, typeof(CoercionTestPoint)));
-        Assert.Null(ArgumentCoercion.CoerceValue(null, typeof(int)));
+        Assert.Null(ArgumentCoercion.CoerceValue(null, typeof(CoercionTestPoint)));
+        Assert.Null(ArgumentCoercion.CoerceValue(null, typeof(string)));
+        Assert.Null(ArgumentCoercion.CoerceValue(null, typeof(int?)));
+    }
+
+    // Reflection would invoke the method with 0 for a null int: a null is refused for a type that does not take it.
+    [Theory]
+    [InlineData(typeof(int))]
+    [InlineData(typeof(bool))]
+    [InlineData(typeof(Guid))]
+    public void CoerceValue_NullForANonNullableValueType_Throws(Type valueType)
+    {
+        var ex = Assert.Throws<ArgumentException>(() => ArgumentCoercion.CoerceValue(null, valueType));
+        Assert.Contains(valueType.Name, ex.Message);
+    }
+
+    [Fact]
+    public void Coerce_NullForANonNullableValueParameter_ThrowsAndNamesTheArgument()
+    {
+        var ex = Assert.Throws<ArgumentException>(() => ArgumentCoercion.Coerce([null], Method(nameof(MethodWithInt))));
+        Assert.Contains("argument 0 from 'null' to 'Int32'", ex.Message);
+        Assert.IsType<ArgumentException>(ex.InnerException);
+    }
+
+    [Fact]
+    public void Coerce_NullForANullableValueParameter_PassesThrough()
+    {
+        var result = ArgumentCoercion.Coerce([null], Method(nameof(MethodWithNullable)));
+        Assert.Null(result[0]);
     }
 
     [Fact]

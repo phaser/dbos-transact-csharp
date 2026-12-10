@@ -419,10 +419,12 @@ public sealed class PostgresWorkflowDao : WorkflowDao
                     THEN @ExecutorId
                     ELSE workflow_status.executor_id
                 END,
-                -- A recovery or dequeue of a PENDING workflow installs this execution's owner token: an earlier
-                -- execution still running stops at its next checkpoint, because its token no longer matches.
+                -- A recovery or dequeue of a PENDING workflow that holds no token (a resumed or a legacy row) installs
+                -- this execution's. A PENDING row that holds a token is a claimed or running execution: it keeps its
+                -- token, so the start below does not run it and rolls this update back (attempts and executor too).
+                -- A recovery returns such a row to its queue first (clearing the token), and the queue's claim takes it.
                 owner_xid = CASE
-                    WHEN @IncrementAttempts = 1 AND workflow_status.status = 'PENDING'
+                    WHEN @IncrementAttempts = 1 AND workflow_status.status = 'PENDING' AND workflow_status.owner_xid IS NULL
                     THEN @OwnerXid
                     ELSE workflow_status.owner_xid
                 END
@@ -495,7 +497,9 @@ public sealed class PostgresWorkflowDao : WorkflowDao
 
             var workflowState = WorkflowStateExtensions.ParseDbStatus(row.Status!);
 
-            if (row.OwnerXid != ownerXid && !isRecoveryRequest && !isDequeuedRequest)
+            // Another execution's row: a plain start never runs it, and a recovery or dequeue start does not run a
+            // PENDING one that kept another token (the upsert did not take it).
+            if (row.OwnerXid != ownerXid && (incrementAttempts == 0 || workflowState == WorkflowState.Pending))
             {
                 if (workflowState == WorkflowState.MaxRecoveryAttemptsExceeded)
                 {
@@ -510,7 +514,7 @@ public sealed class PostgresWorkflowDao : WorkflowDao
                     result = new WorkflowInitResult(workflowState, row.DeadlineEpochMs, false, row.Serialization);
                 }
             }
-            else if (row.RecoveryAttempts > maxRetries + 1)
+            else if ((long)row.RecoveryAttempts > (long)maxRetries + 1) // in long: int.MaxValue + 1 would wrap
             {
                 // Dead-lettered with its queue kept (as Java's WorkflowDAO.deadLetterWorkflows), so a resume puts it
                 // back on that queue; it has no owner any more.

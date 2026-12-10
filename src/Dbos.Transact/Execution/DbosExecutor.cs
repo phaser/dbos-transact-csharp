@@ -53,12 +53,21 @@ public sealed class DbosExecutor : IAsyncDisposable
     /// <summary>App version reported on workflows started by this executor.</summary>
     public string? LatestApplicationVersion => _appVersion;
 
-    /// <summary>Looks up a workflow by its fully qualified name (workflowName, className, instanceName).</summary>
+    /// <summary>
+    /// Looks up a workflow by its fully qualified name (workflowName, className, instanceName). The registry is keyed by
+    /// the joined <c>name/class/instance</c> string, where <c>"A/B"</c> + <c>"C"</c> and <c>"A"</c> + <c>"B/C"</c> meet:
+    /// the workflow found must match each component too, else there is none.
+    /// </summary>
     public RegisteredWorkflow? GetRegisteredWorkflow(string workflowName, string? className, string? instanceName = null)
     {
         var fq = RegisteredWorkflow.FullyQualifiedName(workflowName, className ?? string.Empty, instanceName);
-        return _workflowMap.TryGetValue(fq, out var wf) ? wf : null;
+        return _workflowMap.TryGetValue(fq, out var wf) && KeyOf(wf) == WorkflowKey.Of(workflowName, className, instanceName)
+            ? wf
+            : null;
     }
+
+    private static WorkflowKey KeyOf(RegisteredWorkflow workflow) =>
+        WorkflowKey.Of(workflow.WorkflowName, workflow.ClassName, workflow.InstanceName);
 
     /// <summary>Returns all registered workflows.</summary>
     public IReadOnlyCollection<RegisteredWorkflow> GetRegisteredWorkflows() => _workflowMap.Values.ToArray();
@@ -104,11 +113,14 @@ public sealed class DbosExecutor : IAsyncDisposable
         return _db.ReenqueueForRecoveryAsync(executorIds, appVersion, Constants.DbosInternalQueue, ct);
     }
 
+    /// <summary>The keys (name, class, instance) of the workflows registered here: the queue service claims only these.</summary>
+    internal IReadOnlyCollection<WorkflowKey> RegisteredWorkflowKeys => _workflowMap.Values.Select(KeyOf).ToArray();
+
     /// <summary>
-    /// The fully qualified names (<c>name/class/instance</c>) of the workflows registered here: the queue service
-    /// claims only these.
+    /// The serializations this executor reads (see <see cref="DbosSerializers.Named" />): the queue service claims only
+    /// rows recorded with one of these, or with none.
     /// </summary>
-    internal IReadOnlyCollection<string> RegisteredWorkflowNames => _workflowMap.Keys.ToArray();
+    internal IReadOnlyCollection<string> KnownSerializations => DbosSerializers.KnownNames(_serializer);
 
     /// <summary>Reads the durable external-state value for the given (service, workflow, key).</summary>
     public Task<ExternalState?> GetExternalStateAsync(string service, string workflowName, string key, CancellationToken ct = default) =>
@@ -129,6 +141,13 @@ public sealed class DbosExecutor : IAsyncDisposable
     /// on a background task. Returns a handle that resolves to the workflow result.
     /// Port of Java's <c>executeWorkflow</c>.
     /// </summary>
+    /// <param name="isDequeuedRequest">
+    /// Counts the start as a dequeue: it may take an existing PENDING workflow that holds no owner token (a resumed or
+    /// a legacy row), and counts an attempt when it does. It never takes over a claimed or running execution: on a
+    /// PENDING workflow that holds a token it runs no body, counts no attempt, and returns a handle that waits for that
+    /// execution's result, as a plain start of a workflow already in progress does. The queue service does not use
+    /// it: its claim gives the token itself.
+    /// </param>
     public Task<WorkflowHandle<T>> StartWorkflowAsync<T>(
         RegisteredWorkflow workflow,
         object?[]? args = null,
@@ -183,7 +202,6 @@ public sealed class DbosExecutor : IAsyncDisposable
             Serialization: _serializer.Name);
 
         // Mirror Java DBOSExecutor: missing/non-positive MaxRecoveryAttempts falls back to the default.
-        // (Using int.MaxValue here trips the DAO's `maxRetries + 1` overflow check.)
         var maxRetries = workflow.MaxRecoveryAttempts > 0
             ? workflow.MaxRecoveryAttempts
             : Constants.DefaultMaxRecoveryAttempts;
@@ -221,31 +239,30 @@ public sealed class DbosExecutor : IAsyncDisposable
         if (status is null)
             return null;
 
-        var fqName = RegisteredWorkflow.FullyQualifiedName(
-            status.WorkflowName ?? string.Empty,
-            status.ClassName ?? string.Empty,
-            status.InstanceName);
+        // The claim takes only workflows registered here (each of name, class and instance matched), and a registration
+        // is never removed, so only a provider that ignores the claim's filter gets here. Never an ERROR: an executor
+        // that has the workflow can run it. The row stays PENDING under this executor, as Java leaves it, and the next
+        // recovery of this executor re-enqueues it.
+        var workflow = GetRegisteredWorkflow(status.WorkflowName ?? string.Empty, status.ClassName, status.InstanceName)
+            ?? throw new DbosWorkflowFunctionNotFoundException(workflowId, RegisteredWorkflow.FullyQualifiedName(
+                status.WorkflowName ?? string.Empty, status.ClassName ?? string.Empty, status.InstanceName));
 
-        // The claim takes only workflows registered here, and a registration is never removed, so only a provider that
-        // ignores the claim's filter gets here. Never an ERROR: an executor that has the workflow can run it. The row
-        // stays PENDING under this executor, as Java leaves it, and the next recovery of this executor re-enqueues it.
-        if (!_workflowMap.TryGetValue(fqName, out var workflow))
-            throw new DbosWorkflowFunctionNotFoundException(workflowId, fqName);
+        // The same for a serialization this executor does not know: a gap of this executor, not of the data. Nothing is
+        // decoded or written, least of all in a format other than the row's.
+        var rowSerializer = DbosSerializers.Named(status.Serialization, _serializer)
+            ?? throw new DbosUnknownSerializationException(workflowId, status.Serialization!);
 
         object?[]? inputs;
         try
         {
-            if (DbosSerializers.Named(status.Serialization, _serializer) is null)
-                throw new DbosWorkflowInputsException(workflowId, status.Serialization, "this executor knows no serializer of that name");
             var rawInputs = await _db.GetWorkflowInputsAsync(workflowId, ct).ConfigureAwait(false);
             inputs = DecodeInputs(workflowId, workflow, rawInputs, status.Serialization);
         }
         catch (DbosWorkflowInputsException ex)
         {
-            // Recorded with the row's serializer when this executor has it, else its own, as Java's
-            // persistWorkflowError. Only while the claim holds: a cancellation or a new claim since then stands.
-            var writer = DbosSerializers.Named(status.Serialization, _serializer) ?? _serializer;
-            await _db.RecordWorkflowErrorAsync(workflowId, writer.SerializeException(ex), claimToken, ct).ConfigureAwait(false);
+            // Recorded with the row's serializer, as Java's persistWorkflowError. Only while the claim holds: a
+            // cancellation or a new claim since then stands.
+            await _db.RecordWorkflowErrorAsync(workflowId, rowSerializer.SerializeException(ex), claimToken, ct).ConfigureAwait(false);
             return null;
         }
 
@@ -271,7 +288,10 @@ public sealed class DbosExecutor : IAsyncDisposable
         DateTimeOffset? deadline,
         WorkflowInitResult initResult)
     {
-        var rowSerializer = DbosSerializers.Named(initResult.Serialization, _serializer) ?? _serializer;
+        // Never this executor's own in place of a serialization it does not know: nothing is written in a format other
+        // than the row's. (A claimed start checks it before it starts; this guards the public starts.)
+        var rowSerializer = DbosSerializers.Named(initResult.Serialization, _serializer)
+            ?? throw new DbosUnknownSerializationException(workflowId, initResult.Serialization!);
 
         // Already past deadline — cancel immediately, only while this start still owns the workflow.
         if (initResult.DeadlineEpochMs.HasValue
@@ -335,7 +355,12 @@ public sealed class DbosExecutor : IAsyncDisposable
     /// <summary>
     /// Loads a previously-enqueued or crashed workflow from the database by ID and re-executes it.
     /// The caller is responsible for ensuring the workflow is already in a runnable state (PENDING or ENQUEUED).
-    /// Port of Java's <c>executeWorkflowById</c>.
+    /// Port of Java's <c>executeWorkflowById</c>. With <paramref name="isRecoveryRequest" /> or
+    /// <paramref name="isDequeuedRequest" />, it runs a PENDING workflow only when it holds no owner token (a resumed or a
+    /// legacy row), and counts an attempt when it does. Neither flag takes over a claimed or running execution: a
+    /// PENDING workflow that holds a token runs no body here and counts no attempt. A crashed execution's workflow is
+    /// recovered by returning it to its queue (<see cref="RecoverPendingWorkflowsAsync(IReadOnlyList{string}, CancellationToken)" />),
+    /// whose claim then gives it a new token.
     /// </summary>
     public async Task ExecuteWorkflowByIdAsync(
         string workflowId,
@@ -346,13 +371,9 @@ public sealed class DbosExecutor : IAsyncDisposable
         var status = await _db.GetWorkflowStatusAsync(workflowId, ct).ConfigureAwait(false)
             ?? throw new InvalidOperationException($"Workflow not found: {workflowId}");
 
-        var fqName = RegisteredWorkflow.FullyQualifiedName(
-            status.WorkflowName ?? string.Empty,
-            status.ClassName ?? string.Empty,
-            status.InstanceName);
-
-        if (!_workflowMap.TryGetValue(fqName, out var workflow))
-            throw new DbosWorkflowFunctionNotFoundException(workflowId, fqName);
+        var workflow = GetRegisteredWorkflow(status.WorkflowName ?? string.Empty, status.ClassName, status.InstanceName)
+            ?? throw new DbosWorkflowFunctionNotFoundException(workflowId, RegisteredWorkflow.FullyQualifiedName(
+                status.WorkflowName ?? string.Empty, status.ClassName ?? string.Empty, status.InstanceName));
 
         var rawInputs = await _db.GetWorkflowInputsAsync(workflowId, ct).ConfigureAwait(false);
         var serialization = await _db.GetWorkflowSerializationAsync(workflowId, ct).ConfigureAwait(false);
@@ -378,7 +399,7 @@ public sealed class DbosExecutor : IAsyncDisposable
             return null;
 
         var serializer = DbosSerializers.Named(serialization, _serializer)
-            ?? throw new DbosWorkflowInputsException(workflowId, serialization, "this executor knows no serializer of that name");
+            ?? throw new DbosUnknownSerializationException(workflowId, serialization!);
         object? decoded;
         try
         {
@@ -472,8 +493,9 @@ public sealed class DbosExecutor : IAsyncDisposable
         var prev = await _db.CheckStepExecutionAsync(workflowId, functionId, functionName, ct)
             .ConfigureAwait(false);
 
-        // A checkpoint is read with the serializer that wrote it, recorded beside it.
-        if (prev.Error is not null || prev.Output is not null)
+        // A checkpoint is read with the serializer that wrote it, recorded beside it. Its presence, not its payload,
+        // says the step ran: a step that returned null recorded neither an output nor an error, and replays as null.
+        if (prev is not null)
         {
             var reader = DbosSerializers.Named(prev.Serialization, _serializer)
                 ?? throw new InvalidOperationException(

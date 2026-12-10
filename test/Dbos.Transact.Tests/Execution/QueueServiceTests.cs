@@ -100,7 +100,9 @@ file static class AbandonedRows
         return id;
     }
 
-    // Counts earlier recoveries of a PENDING row, as each recovery start does.
+    // Counts earlier recoveries of a PENDING row. A recovery start never takes a row that holds an owner token, so each
+    // round revokes the token first (a cancel, then a resume to PENDING with none); the recovery start then takes the
+    // row and counts one attempt.
     public static async Task AddAttemptsAsync(SystemDatabase db, string id, string executorId, string appVersion, int attempts)
     {
         var row = new WorkflowStatusInternal(
@@ -110,7 +112,12 @@ file static class AbandonedRows
             ExecutorId: executorId, AppVersion: appVersion, AppId: null, Timeout: null, Deadline: null,
             ParentWorkflowId: null, Serialization: DbosJsonSerializer.Instance.Name);
         for (var i = 0; i < attempts; i++)
-            await db.InitWorkflowStatusAsync(row, maxRetries: 100, isRecoveryRequest: true, isDequeuedRequest: false);
+        {
+            await db.CancelWorkflowsAsync([id]);
+            await db.ResumeWorkflowsAsync([id], queueName: null);
+            var start = await db.InitWorkflowStatusAsync(row, maxRetries: 100, isRecoveryRequest: true, isDequeuedRequest: false);
+            Assert.True(start.ShouldExecuteOnThisExecutor);
+        }
     }
 
     public static async Task<WorkflowStatus> WaitForStateAsync(SystemDatabase db, string id, WorkflowState state)
@@ -135,11 +142,12 @@ file static class QueueServiceTests
     private static string Unique(string what) => $"{what}-{Guid.NewGuid():N}";
 
     // Recovered workflows run through the internal queue, which a queue service always polls, whatever it listens to.
-    // A row whose data cannot be read fails alone with its cause recorded; a row of a workflow not registered here is
-    // not claimed and waits, ENQUEUED and untouched, for an executor that has it; the rows around them run. Rows
-    // recorded with the portable serializer, in this port's array form or in the positionalArgs envelope of the other
-    // runtimes, are decoded with that serializer and converted to the declared parameter types.
-    public static async Task RecoveredRowsWithBadDataFailAloneAnUnregisteredOneWaitsAndTheSiblingsRun(SystemDatabase db)
+    // A row whose data cannot be read in a serialization this executor knows fails alone with its cause recorded; a row
+    // of a workflow not registered here, or recorded in a serialization this executor does not know, is not claimed
+    // and waits, ENQUEUED and untouched, for an executor that can run it; the rows around them run. Rows recorded with
+    // the portable serializer, in this port's array form or in the positionalArgs envelope of the other runtimes, are
+    // decoded with that serializer and converted to the declared parameter types.
+    public static async Task RecoveredRowsWithBadDataFailAloneRowsItCannotRunWaitAndTheSiblingsRun(SystemDatabase db)
     {
         var deadExecutor = Unique("dead");
         var version = Unique("v");
@@ -182,18 +190,19 @@ file static class QueueServiceTests
         var noType = await AbandonedRows.WaitForStateAsync(db, typeless, WorkflowState.Error);
         Assert.Contains(nameof(DbosWorkflowInputsException), noType.Error!.SerializedError);
         Assert.Contains(nameof(ArgumentNullException), noType.Error.SerializedError); // its cause
-        var notKnown = await AbandonedRows.WaitForStateAsync(db, unknownSerializer, WorkflowState.Error);
-        Assert.Contains("some_other_format", notKnown.Error!.SerializedError);
         var named = await AbandonedRows.WaitForStateAsync(db, namedArgs, WorkflowState.Error);
         Assert.Contains("named arguments", named.Error!.SerializedError);
         Assert.Equal(3, svc.InvocationCount);
 
-        // Every other row is settled by now, and the poller has passed over this one many times.
-        var waiting = (await db.GetWorkflowStatusAsync(unregistered))!;
-        Assert.Equal(WorkflowState.Enqueued, waiting.Status);
-        Assert.Equal(Constants.DbosInternalQueue, waiting.QueueName);
-        Assert.Equal(1, waiting.RecoveryAttempts); // never claimed
-        Assert.Null(waiting.Error);
+        // Every other row is settled by now, and the poller has passed over these many times.
+        foreach (var id in new[] { unregistered, unknownSerializer })
+        {
+            var waiting = (await db.GetWorkflowStatusAsync(id))!;
+            Assert.Equal(WorkflowState.Enqueued, waiting.Status);
+            Assert.Equal(Constants.DbosInternalQueue, waiting.QueueName);
+            Assert.Equal(1, waiting.RecoveryAttempts); // never claimed
+            Assert.Null(waiting.Error);
+        }
     }
 
     // On a queue of concurrency one, a row of a workflow this executor has not registered is not claimed: it takes no
@@ -394,10 +403,10 @@ public sealed class PostgresQueueServiceTests : IClassFixture<PostgresFixture>, 
     }
 
     [Fact]
-    public async Task RecoveredRowsWithBadDataFailAloneAnUnregisteredOneWaitsAndTheSiblingsRun()
+    public async Task RecoveredRowsWithBadDataFailAloneRowsItCannotRunWaitAndTheSiblingsRun()
     {
         await using var db = OpenDb();
-        await QueueServiceTests.RecoveredRowsWithBadDataFailAloneAnUnregisteredOneWaitsAndTheSiblingsRun(db);
+        await QueueServiceTests.RecoveredRowsWithBadDataFailAloneRowsItCannotRunWaitAndTheSiblingsRun(db);
     }
 
     [Fact]
@@ -490,10 +499,10 @@ public sealed class SqliteQueueServiceTests : IAsyncLifetime, IDisposable
     }
 
     [Fact]
-    public async Task RecoveredRowsWithBadDataFailAloneAnUnregisteredOneWaitsAndTheSiblingsRun()
+    public async Task RecoveredRowsWithBadDataFailAloneRowsItCannotRunWaitAndTheSiblingsRun()
     {
         await using var db = OpenDb();
-        await QueueServiceTests.RecoveredRowsWithBadDataFailAloneAnUnregisteredOneWaitsAndTheSiblingsRun(db);
+        await QueueServiceTests.RecoveredRowsWithBadDataFailAloneRowsItCannotRunWaitAndTheSiblingsRun(db);
     }
 
     [Fact]

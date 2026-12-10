@@ -69,12 +69,13 @@ public abstract class SystemDatabase : IAsyncDisposable
     public async Task<WorkflowInitResult?> StartClaimedWorkflowAsync(
         string workflowId, string ownerXid, int maxRetries, CancellationToken ct = default)
     {
-        var claim = await DbRetryAsync(c => WorkflowDao.GetWorkflowClaimAsync(workflowId, c), ct).ConfigureAwait(false);
+        var claim = await GetWorkflowClaimAsync(workflowId, ct).ConfigureAwait(false);
         if (claim is null)
             return null;
         if (claim.Status != WorkflowState.Pending || claim.OwnerXid != ownerXid)
             return new WorkflowInitResult(claim.Status, claim.DeadlineEpochMs, false, claim.Serialization);
-        if (claim.RecoveryAttempts > maxRetries + 1)
+        // In long: a MaxRecoveryAttempts of int.MaxValue would wrap maxRetries + 1.
+        if ((long)claim.RecoveryAttempts > (long)maxRetries + 1)
         {
             if (await DbRetryAsync(c => WorkflowDao.DeadLetterOwnedWorkflowAsync(workflowId, ownerXid, c), ct).ConfigureAwait(false))
                 throw new DbosMaxRecoveryAttemptsExceededException(workflowId, maxRetries);
@@ -86,6 +87,10 @@ public abstract class SystemDatabase : IAsyncDisposable
             OwnerXid = ownerXid,
         };
     }
+
+    /// <inheritdoc cref="Daos.WorkflowDao.GetWorkflowClaimAsync" />
+    internal Task<WorkflowClaim?> GetWorkflowClaimAsync(string workflowId, CancellationToken ct = default) =>
+        DbRetryAsync(c => WorkflowDao.GetWorkflowClaimAsync(workflowId, c), ct);
 
     /// <inheritdoc cref="Daos.WorkflowDao.CancelOwnedWorkflowAsync" />
     public Task<bool> CancelOwnedWorkflowAsync(string workflowId, string ownerXid, CancellationToken ct = default) =>
@@ -125,7 +130,10 @@ public abstract class SystemDatabase : IAsyncDisposable
 
     /// <summary>
     /// Polls the database until the workflow completes, then deserializes and returns the result.
-    /// Port of Java's <c>WorkflowDAO.awaitWorkflowResult</c>.
+    /// Port of Java's <c>WorkflowDAO.awaitWorkflowResult</c>. An output or error is read with the serialization recorded
+    /// on the row (<paramref name="serializer" /> for a row recorded without one); a serialization
+    /// <paramref name="serializer" /> does not know throws <see cref="DbosUnknownSerializationException" />, with
+    /// nothing decoded. A dead-lettered workflow throws <see cref="DbosMaxRecoveryAttemptsExceededException" />.
     /// </summary>
     public async Task<T> AwaitWorkflowResultAsync<T>(string workflowId, IDbosSerializer serializer, CancellationToken ct = default)
     {
@@ -137,25 +145,34 @@ public abstract class SystemDatabase : IAsyncDisposable
 
             if (status is not null)
             {
-                // Read with the serializer that wrote it, which is not this executor's for a portable row.
-                var reader = DbosSerializers.Named(status.Serialization, serializer) ?? serializer;
                 switch (status.Status)
                 {
                     case WorkflowState.Success:
-                        return (T)ArgumentCoercion.CoerceValue(reader.Deserialize(status.Output as string), typeof(T))!;
+                        return (T)ArgumentCoercion.CoerceValue(ReaderOf(workflowId, status, serializer).Deserialize(status.Output as string), typeof(T))!;
 
                     case WorkflowState.Error:
-                        var ex = reader.DeserializeException(status.Error?.SerializedError);
+                        var ex = ReaderOf(workflowId, status, serializer).DeserializeException(status.Error?.SerializedError);
                         throw ex ?? new InvalidOperationException($"Workflow {workflowId} failed with no error payload.");
 
                     case WorkflowState.Cancelled:
                         throw new DbosAwaitedWorkflowCancelledException(workflowId);
+
+                    case WorkflowState.MaxRecoveryAttemptsExceeded:
+                        // As Java: the attempt that pushed the count past maxRetries + 1 dead-lettered it, so the row
+                        // carries maxRetries + 2 attempts.
+                        throw new DbosMaxRecoveryAttemptsExceededException(workflowId, Math.Max(0, (status.RecoveryAttempts ?? 0) - 2));
                 }
             }
 
             await Task.Delay(AwaitPollInterval, ct).ConfigureAwait(false);
         }
     }
+
+    // The serializer that wrote the row's output or error, which is not the caller's for a portable row. Never the
+    // caller's in place of one it does not know: its decoder would read another format.
+    private static IDbosSerializer ReaderOf(string workflowId, WorkflowStatus status, IDbosSerializer serializer) =>
+        DbosSerializers.Named(status.Serialization, serializer)
+        ?? throw new DbosUnknownSerializationException(workflowId, status.Serialization!);
 
     public Task CancelWorkflowsAsync(IReadOnlyList<string> workflowIds, CancellationToken ct = default) =>
         DbRetryAsync(c => WorkflowDao.CancelWorkflowsAsync(workflowIds, c), ct);
@@ -182,10 +199,10 @@ public abstract class SystemDatabase : IAsyncDisposable
         DbRetryAsync(c => StepsDao.SleepAsync(workflowId, functionId, duration, c), ct);
 
     /// <summary>
-    /// Opens a connection and checks whether a step was already recorded, returning its prior result
-    /// if so, or an empty <see cref="StepResult"/> if the step has not yet run.
+    /// Opens a connection and checks whether a step was already recorded, returning its prior result if so (one with
+    /// neither output nor error for a step that returned null), or null if the step has not yet run.
     /// </summary>
-    public async Task<StepResult> CheckStepExecutionAsync(
+    public async Task<StepResult?> CheckStepExecutionAsync(
         string workflowId, int functionId, string functionName, CancellationToken ct = default)
     {
         for (int attempt = 1; ; attempt++)
@@ -241,8 +258,9 @@ public abstract class SystemDatabase : IAsyncDisposable
     /// <inheritdoc cref="Daos.QueuesDao.GetAndStartQueuedWorkflowsAsync" />
     public Task<IReadOnlyList<string>> GetAndStartQueuedWorkflowsAsync(
         Queue queue, string executorId, string? appVersion, string? partitionKey, string ownerXid,
-        IReadOnlyCollection<string>? workflowNames = null, CancellationToken ct = default) =>
-        DbRetryAsync(c => QueuesDao.GetAndStartQueuedWorkflowsAsync(queue, executorId, appVersion, partitionKey, ownerXid, workflowNames, c), ct);
+        IReadOnlyCollection<WorkflowKey>? workflows = null, IReadOnlyCollection<string>? serializations = null,
+        CancellationToken ct = default) =>
+        DbRetryAsync(c => QueuesDao.GetAndStartQueuedWorkflowsAsync(queue, executorId, appVersion, partitionKey, ownerXid, workflows, serializations, c), ct);
 
     /// <inheritdoc cref="Daos.QueuesDao.ReenqueueForRecoveryAsync" />
     public Task<IReadOnlyList<string>> ReenqueueForRecoveryAsync(

@@ -15,4 +15,13 @@ internal static class DbosSerializers
         : name == DbosPortableSerializer.SerializerName ? DbosPortableSerializer.Instance
         : name == DbosJsonSerializer.SerializerName ? DbosJsonSerializer.Instance
         : null;
+
+    /// <summary>
+    /// Every name <see cref="Named" /> resolves with <paramref name="configured" />: its own and the built-in ones. A
+    /// queue's claim takes only rows recorded with one of these (or with none).
+    /// </summary>
+    public static IReadOnlyCollection<string> KnownNames(IDbosSerializer configured) =>
+        new[] { configured.Name, DbosPortableSerializer.SerializerName, DbosJsonSerializer.SerializerName }
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
 }

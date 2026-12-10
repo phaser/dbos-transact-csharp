@@ -161,7 +161,7 @@ public sealed class SystemDatabaseTests
 
     private sealed class NoOpStepsDao : StepsDao
     {
-        public override Task<StepResult> CheckStepExecutionTxnAsync(IDbConnection c, string w, int f, string n, CancellationToken ct = default) => throw new NotImplementedException();
+        public override Task<StepResult?> CheckStepExecutionTxnAsync(IDbConnection c, string w, int f, string n, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task RecordStepResultTxnAsync(IDbConnection c, StepResult r, long s, long e, string? x, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task<IReadOnlyList<StepInfo>> ListWorkflowStepsAsync(string w, bool l, int? lim, int? o, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task SleepAsync(string w, int f, TimeSpan d, CancellationToken ct = default) => throw new NotImplementedException();
@@ -171,7 +171,7 @@ public sealed class SystemDatabaseTests
     {
         public override Task<bool> ClearQueueAssignmentAsync(string w, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task<IReadOnlyList<string>> GetQueuePartitionsAsync(string q, CancellationToken ct = default) => throw new NotImplementedException();
-        public override Task<IReadOnlyList<string>> GetAndStartQueuedWorkflowsAsync(Queue q, string e, string? v, string? p, string x, IReadOnlyCollection<string>? n, CancellationToken ct = default) => throw new NotImplementedException();
+        public override Task<IReadOnlyList<string>> GetAndStartQueuedWorkflowsAsync(Queue q, string e, string? v, string? p, string x, IReadOnlyCollection<WorkflowKey>? n, IReadOnlyCollection<string>? s, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task<IReadOnlyList<string>> ReenqueueForRecoveryAsync(IReadOnlyList<string> e, string? v, string q, CancellationToken ct = default) => throw new NotImplementedException();
     }
 

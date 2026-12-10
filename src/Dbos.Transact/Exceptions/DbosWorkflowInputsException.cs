@@ -2,7 +2,8 @@ namespace Dbos.Transact.Exceptions;
 
 /// <summary>
 /// Thrown when the recorded inputs of a workflow cannot be turned into arguments for its registered function: the
-/// recorded serialization is unknown, or the values do not decode to the function's declared parameter types.
+/// values do not decode, in a serialization this executor knows, to the function's declared parameter types. An
+/// unknown serialization is <see cref="DbosUnknownSerializationException" /> instead.
 /// </summary>
 public sealed class DbosWorkflowInputsException : DbosException
 {

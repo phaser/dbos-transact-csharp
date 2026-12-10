@@ -38,6 +38,22 @@ public sealed class DbosSerializersTests
         Assert.Null(DbosSerializers.Named("py_pickle", DbosJsonSerializer.Instance));
     }
 
+    // The claim's filter: exactly the names Named resolves, each once.
+    [Fact]
+    public void KnownNames_AreTheConfiguredNameAndTheBuiltInOnes()
+    {
+        var custom = new NamedSerializer("custom_codec");
+
+        Assert.Equal(
+            new[] { "custom_codec", DbosPortableSerializer.SerializerName, DbosJsonSerializer.SerializerName },
+            DbosSerializers.KnownNames(custom));
+        Assert.Equal(
+            new[] { DbosJsonSerializer.SerializerName, DbosPortableSerializer.SerializerName },
+            DbosSerializers.KnownNames(DbosJsonSerializer.Instance));
+        Assert.All(DbosSerializers.KnownNames(custom), name => Assert.NotNull(DbosSerializers.Named(name, custom)));
+        Assert.DoesNotContain("py_pickle", DbosSerializers.KnownNames(custom));
+    }
+
     /// <summary>A custom serializer that reports a given name and serializes nothing.</summary>
     private sealed class NamedSerializer(string name) : IDbosSerializer
     {

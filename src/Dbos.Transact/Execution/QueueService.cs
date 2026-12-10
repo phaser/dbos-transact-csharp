@@ -124,12 +124,13 @@ public sealed class QueueService : IAsyncDisposable
     {
         // Claims only workflows of this executor's application version (or of none), as Java's QueueService: a
         // recovered workflow keeps its version, and runs only on an executor of that version. And only workflows
-        // registered here: another row stays ENQUEUED, takes no concurrency slot, and waits for an executor that has
-        // it. The claim installs this poll's owner token, and each start runs only under it, as Java's.
+        // registered here, recorded in a serialization this executor reads: another row stays ENQUEUED, takes no
+        // concurrency slot, and waits for an executor that can run it. The claim installs this poll's owner token, and
+        // each start runs only under it, as Java's.
         var claimToken = Guid.NewGuid().ToString();
         var workflowIds = await _db.GetAndStartQueuedWorkflowsAsync(
             queue, _executor.ExecutorId, _executor.LatestApplicationVersion, partition,
-            claimToken, _executor.RegisteredWorkflowNames, ct).ConfigureAwait(false);
+            claimToken, _executor.RegisteredWorkflowKeys, _executor.KnownSerializations, ct).ConfigureAwait(false);
 
         foreach (var id in workflowIds)
         {

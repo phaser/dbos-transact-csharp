@@ -470,8 +470,10 @@ public sealed class SqliteWorkflowDao : WorkflowDao
             }
 
             // If this is an existing row owned by someone else and we're here for recovery/dequeue, increment the attempt
-            // counter and, on a PENDING workflow, install this execution's owner token: an earlier execution still
-            // running stops at its next checkpoint, because its token no longer matches.
+            // counter and, on a PENDING workflow that holds no owner token (a resumed or a legacy row), install this
+            // execution's. A PENDING row that holds a token is a claimed or running execution: it keeps its token, so
+            // the start fails closed below and rolls this update back (attempts and executor too). A recovery returns
+            // such a row to its queue first (clearing the token), and the queue's claim then takes it.
             if (row.OwnerXid != ownerXid && incrementAttempts)
             {
                 const string updateSql = """
@@ -486,7 +488,7 @@ public sealed class SqliteWorkflowDao : WorkflowDao
                             ELSE executor_id
                         END,
                         owner_xid = CASE
-                            WHEN status = 'PENDING' THEN @OwnerXid
+                            WHEN status = 'PENDING' AND owner_xid IS NULL THEN @OwnerXid
                             ELSE owner_xid
                         END
                     WHERE workflow_uuid = @WorkflowId
@@ -512,7 +514,9 @@ public sealed class SqliteWorkflowDao : WorkflowDao
 
             var workflowState = WorkflowStateExtensions.ParseDbStatus(row.Status!);
 
-            if (row.OwnerXid != ownerXid && !isRecoveryRequest && !isDequeuedRequest)
+            // Another execution's row: a plain start never runs it, and a recovery or dequeue start does not run a
+            // PENDING one that kept another token (it did not take it above).
+            if (row.OwnerXid != ownerXid && (!incrementAttempts || workflowState == WorkflowState.Pending))
             {
                 tx.Rollback();
                 finalised = true;
@@ -521,7 +525,7 @@ public sealed class SqliteWorkflowDao : WorkflowDao
                 else
                     result = new WorkflowInitResult(workflowState, row.DeadlineEpochMs, false, row.Serialization);
             }
-            else if (row.RecoveryAttempts > maxRetries + 1)
+            else if ((long)row.RecoveryAttempts > (long)maxRetries + 1) // in long: int.MaxValue + 1 would wrap
             {
                 // Dead-lettered with its queue kept (as Java's WorkflowDAO.deadLetterWorkflows), so a resume puts it
                 // back on that queue; it has no owner any more.

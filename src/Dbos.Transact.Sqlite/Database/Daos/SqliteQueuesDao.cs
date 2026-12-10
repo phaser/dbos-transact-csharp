@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using Dapper;
+using Dbos.Transact.Database;
 using Dbos.Transact.Database.Daos;
 using Dbos.Transact.Workflow;
 
@@ -69,14 +70,14 @@ public sealed class SqliteQueuesDao : QueuesDao
 
     public override async Task<IReadOnlyList<string>> GetAndStartQueuedWorkflowsAsync(
         Queue queue, string executorId, string? appVersion, string? partitionKey,
-        string ownerXid, IReadOnlyCollection<string>? workflowNames,
+        string ownerXid, IReadOnlyCollection<WorkflowKey>? workflows, IReadOnlyCollection<string>? serializations,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(ownerXid);
         if (string.IsNullOrEmpty(partitionKey))
             partitionKey = null;
         // An executor with no registered workflow can run nothing it would claim.
-        if (workflowNames is { Count: 0 })
+        if (workflows is { Count: 0 })
             return Array.Empty<string>();
 
         await using var connection = _connectionFactory();
@@ -172,23 +173,41 @@ public sealed class SqliteQueuesDao : QueuesDao
               AND status = @Enqueued
               AND (application_version = @AppVersion OR application_version IS NULL)
             """);
+        var selectParameters = new DynamicParameters(new
+        {
+            QueueName = queue.Name,
+            Enqueued = WorkflowState.Enqueued.ToDbString(),
+            AppVersion = appVersion,
+            PartitionKey = partitionKey,
+            MaxTasks = maxTasks,
+        });
         if (partitionKey is not null)
             selectSql.Append(" AND queue_partition_key = @PartitionKey");
-        // Only what this executor has registered: any other row stays ENQUEUED for an executor that can run it.
-        if (workflowNames is not null)
-            selectSql.Append(" AND (COALESCE(name, '') || '/' || COALESCE(class_name, '') || '/' || COALESCE(config_name, '')) IN @WorkflowNames");
+        // Only what this executor has registered, each component compared on its own (a joined name/class/instance
+        // string is ambiguous): any other row stays ENQUEUED for an executor that can run it.
+        if (workflows is not null)
+        {
+            var matches = workflows.Select((w, i) =>
+            {
+                selectParameters.Add($"WfName{i}", w.WorkflowName);
+                selectParameters.Add($"WfClass{i}", w.ClassName);
+                selectParameters.Add($"WfInstance{i}", w.InstanceName);
+                return $"(COALESCE(name, '') = @WfName{i} AND COALESCE(class_name, '') = @WfClass{i} AND COALESCE(config_name, '') = @WfInstance{i})";
+            });
+            selectSql.Append(" AND (").Append(string.Join(" OR ", matches)).Append(')');
+        }
+        // Only what this executor can read: a row recorded in another serialization stays ENQUEUED for an executor
+        // that knows it. A row recorded with none is read with the executor's own.
+        if (serializations is not null)
+        {
+            selectParameters.Add("Serializations", serializations.ToArray());
+            selectSql.Append(" AND (serialization IS NULL OR serialization IN @Serializations)");
+        }
         selectSql.Append(' ').Append(orderClause).Append(" LIMIT @MaxTasks");
 
         var dequeuedIds = (await connection.QueryAsync<string>(
-            new CommandDefinition(selectSql.ToString(), new
-            {
-                QueueName = queue.Name,
-                Enqueued = WorkflowState.Enqueued.ToDbString(),
-                AppVersion = appVersion,
-                PartitionKey = partitionKey,
-                MaxTasks = maxTasks,
-                WorkflowNames = workflowNames?.ToArray(),
-            }, transaction: tx, cancellationToken: ct)).ConfigureAwait(false)).ToList();
+            new CommandDefinition(selectSql.ToString(), selectParameters, transaction: tx, cancellationToken: ct))
+            .ConfigureAwait(false)).ToList();
 
         // 4. UPDATE selected workflows to PENDING. The claim installs the owner token and counts the attempt in the
         // same statement, so the start that follows runs only under this token (as Java's startQueuedWorkflows).

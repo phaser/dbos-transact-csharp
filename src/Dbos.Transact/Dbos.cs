@@ -127,11 +127,12 @@ public sealed class Dbos : IAsyncDisposable
     /// <summary>
     /// Launches DBOS: runs migrations (if enabled), opens the system database, starts the executor, returns the
     /// workflows this executor left <c>PENDING</c> when its previous process stopped to their queues (not with a
-    /// Conductor key), starts the admin server, then the queue and scheduler services, and notifies lifecycle
-    /// listeners. No workflow body runs before launch returns: a recovered workflow runs once the queue service
-    /// claims it, with the runtime already usable. A launch that fails, a lifecycle listener that throws included,
-    /// tells the listeners already notified that DBOS shuts down, stops what it had started, rethrows, and can be
-    /// retried. Idempotent — a second call is a no-op.
+    /// Conductor key), starts the admin server, notifies lifecycle listeners, then starts the queue and scheduler
+    /// services. Recovery runs no workflow body itself: a recovered workflow runs once the queue service claims it,
+    /// with the runtime already usable. Nothing admits a body automatically before every listener has returned, so a
+    /// listener must not wait for work on this instance's queues. A launch that fails, a lifecycle listener that throws
+    /// included, tells the listeners already notified that DBOS shuts down, stops what it had started, rethrows, and
+    /// can be retried. Idempotent — a second call is a no-op.
     /// </summary>
     public async Task LaunchAsync(CancellationToken ct = default)
     {
@@ -175,8 +176,21 @@ public sealed class Dbos : IAsyncDisposable
                 _adminServer.Start();
             }
 
-            // Usable from here on: the workflow bodies the services below start may call this instance.
+            // Usable from here on: the listeners below, and the workflow bodies the services start, may call this
+            // instance.
             _launched = true;
+
+            // The listeners run before any worker that admits a workflow body (queue service, scheduler) starts. A
+            // listener that throws fails the launch like any other step, with no body admitted by this launch: what
+            // started is stopped, and the launch can be retried. The listeners told of this launch are told of its end
+            // first. A workflow a listener starts itself is its own: a failed launch does not undo it.
+            IDbosLifecycleListener[] snapshot;
+            lock (_gate) { snapshot = [.. _lifecycleListeners]; }
+            foreach (var l in snapshot)
+            {
+                l.DbosLaunched();
+                notified.Add(l);
+            }
 
             BeforeWorkersStart?.Invoke();
 
@@ -185,16 +199,6 @@ public sealed class Dbos : IAsyncDisposable
 
             _schedulerService = new SchedulerService(_executor, _systemDatabase, _options.SchedulerPollingInterval);
             _schedulerService.Start();
-
-            // A listener that throws fails the launch like any other step: what started is stopped, and the launch can
-            // be retried. The listeners told of this launch are told of its end first.
-            IDbosLifecycleListener[] snapshot;
-            lock (_gate) { snapshot = [.. _lifecycleListeners]; }
-            foreach (var l in snapshot)
-            {
-                l.DbosLaunched();
-                notified.Add(l);
-            }
         }
         catch
         {
@@ -209,8 +213,9 @@ public sealed class Dbos : IAsyncDisposable
     }
 
     /// <summary>
-    /// Test seam: runs in <see cref="LaunchAsync" /> right before the queue and scheduler services start, the first
-    /// point where a workflow body may run. Shows what such a body finds (the instance launched, the admin server up).
+    /// Test seam: runs in <see cref="LaunchAsync" /> after the lifecycle listeners and right before the queue and
+    /// scheduler services start, the first point where a workflow body may be admitted automatically. Shows what such a
+    /// body finds (the instance launched, the admin server up, the listeners told).
     /// </summary>
     internal Action? BeforeWorkersStart { get; set; }
 

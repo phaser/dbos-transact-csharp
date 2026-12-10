@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using Dapper;
+using Dbos.Transact.Database;
 using Dbos.Transact.Database.Daos;
 using Dbos.Transact.Workflow;
 
@@ -70,14 +71,14 @@ public sealed class PostgresQueuesDao : QueuesDao
 
     public override async Task<IReadOnlyList<string>> GetAndStartQueuedWorkflowsAsync(
         Queue queue, string executorId, string? appVersion, string? partitionKey,
-        string ownerXid, IReadOnlyCollection<string>? workflowNames,
+        string ownerXid, IReadOnlyCollection<WorkflowKey>? workflows, IReadOnlyCollection<string>? serializations,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(ownerXid);
         if (string.IsNullOrEmpty(partitionKey))
             partitionKey = null;
         // An executor with no registered workflow can run nothing it would claim.
-        if (workflowNames is { Count: 0 })
+        if (workflows is { Count: 0 })
             return Array.Empty<string>();
 
         await using var connection = _connectionFactory();
@@ -176,9 +177,18 @@ public sealed class PostgresQueuesDao : QueuesDao
             """);
         if (partitionKey is not null)
             selectSql.Append(" AND queue_partition_key = @PartitionKey");
-        // Only what this executor has registered: any other row stays ENQUEUED, unlocked, for an executor that can run it.
-        if (workflowNames is not null)
-            selectSql.Append(" AND (COALESCE(name, '') || '/' || COALESCE(class_name, '') || '/' || COALESCE(config_name, '')) = ANY(@WorkflowNames)");
+        // Only what this executor has registered, each component compared on its own (a joined name/class/instance
+        // string is ambiguous): any other row stays ENQUEUED, unlocked, for an executor that can run it.
+        if (workflows is not null)
+            selectSql.Append("""
+                 AND EXISTS (
+                    SELECT 1 FROM unnest(@WfNames, @WfClasses, @WfInstances) AS k(n, c, i)
+                    WHERE k.n = COALESCE(name, '') AND k.c = COALESCE(class_name, '') AND k.i = COALESCE(config_name, ''))
+                """);
+        // Only what this executor can read: a row recorded in another serialization stays ENQUEUED, unlocked, for an
+        // executor that knows it. A row recorded with none is read with the executor's own.
+        if (serializations is not null)
+            selectSql.Append(" AND (serialization IS NULL OR serialization = ANY(@Serializations))");
         selectSql.Append(' ').Append(orderClause).Append(' ').Append(lockClause).Append(" LIMIT @MaxTasks");
 
         IEnumerable<string> dequeuedIds;
@@ -192,7 +202,10 @@ public sealed class PostgresQueuesDao : QueuesDao
                     AppVersion = appVersion,
                     PartitionKey = partitionKey,
                     MaxTasks = maxTasks,
-                    WorkflowNames = workflowNames?.ToArray(),
+                    WfNames = workflows?.Select(w => w.WorkflowName).ToArray(),
+                    WfClasses = workflows?.Select(w => w.ClassName).ToArray(),
+                    WfInstances = workflows?.Select(w => w.InstanceName).ToArray(),
+                    Serializations = serializations?.ToArray(),
                 }, transaction: tx, cancellationToken: ct)).ConfigureAwait(false);
         }
         catch
