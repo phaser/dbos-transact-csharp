@@ -290,11 +290,12 @@ public sealed class SqliteWorkflowDao : WorkflowDao
         }
         if (input.WorkflowIdPrefix?.Count > 0)
         {
-            // A prefix is a literal: %, _ and the escape match themselves. The prefixes travel as one JSON array
-            // through json_each, as in SqliteSchedulesDao, so their number never reaches SQLite's expression depth limit.
-            sql.Append(" AND EXISTS (SELECT 1 FROM json_each(@WorkflowIdPrefixes) AS p WHERE workflow_uuid LIKE p.value ESCAPE '\\')");
-            parameters.Add("WorkflowIdPrefixes", System.Text.Json.JsonSerializer.Serialize(input.WorkflowIdPrefix.Select(
-                prefix => prefix.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%")));
+            // A prefix is compared exactly: byte for byte (COLLATE BINARY), with no LIKE wildcards and no case folding,
+            // as on PostgreSQL. The prefixes travel as one JSON array through json_each, as in SqliteSchedulesDao, so
+            // their number never reaches SQLite's expression depth limit.
+            sql.Append(" AND EXISTS (SELECT 1 FROM json_each(@WorkflowIdPrefixes) AS p"
+                + " WHERE substr(workflow_uuid, 1, length(p.value)) = p.value COLLATE BINARY)");
+            parameters.Add("WorkflowIdPrefixes", System.Text.Json.JsonSerializer.Serialize(input.WorkflowIdPrefix));
         }
         if (input.AuthenticatedUser?.Count > 0)
         {
