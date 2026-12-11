@@ -148,10 +148,11 @@ public sealed class SqliteSchedulesDao : SchedulesDao
         if (scheduleNamePrefixes is { Count: > 0 })
         {
             // The prefixes travel as one JSON array and are matched through json_each, a flat set whatever their number:
-            // one OR term per prefix would pass SQLite's expression depth limit (1000) and fail the list.
-            sql.Append(" AND EXISTS (SELECT 1 FROM json_each(@Prefixes) AS p WHERE schedule_name LIKE p.value ESCAPE '\\')");
-            parameters.Add("Prefixes", JsonSerializer.Serialize(scheduleNamePrefixes.Select(
-                prefix => prefix.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%")));
+            // one OR term per prefix would pass SQLite's expression depth limit (1000) and fail the list. Each prefix is
+            // compared exactly, byte for byte (COLLATE BINARY): no LIKE wildcards and no case folding, as on PostgreSQL.
+            sql.Append(" AND EXISTS (SELECT 1 FROM json_each(@Prefixes) AS p"
+                + " WHERE substr(schedule_name, 1, length(p.value)) = p.value COLLATE BINARY)");
+            parameters.Add("Prefixes", JsonSerializer.Serialize(scheduleNamePrefixes));
         }
 
         await using var connection = _connectionFactory();
