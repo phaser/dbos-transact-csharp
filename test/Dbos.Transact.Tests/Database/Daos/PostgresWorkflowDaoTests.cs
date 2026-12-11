@@ -67,4 +67,44 @@ public sealed class PostgresWorkflowDaoTests : IClassFixture<PostgresFixture>
         await using var db = await CreateAsync();
         await WorkflowDaoTests.NoStateFilterListsEveryWorkflow(db, SetStoredStateAsync);
     }
+    private async Task SetColumnAsync(string workflowId, string column, object? value)
+    {
+        await using var conn = new NpgsqlConnection(_fixture.ConnectionString);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"UPDATE \"{_schema}\".workflow_status SET {column} = @Value WHERE workflow_uuid = @WorkflowId";
+        cmd.Parameters.AddWithValue("Value", value ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("WorkflowId", workflowId);
+        Assert.Equal(1, await cmd.ExecuteNonQueryAsync());
+    }
+
+    public static TheoryData<string> FilterFields => new(WorkflowDaoTests.FilterFields);
+
+    [Theory, MemberData(nameof(FilterFields))]
+    public async Task ListWorkflows_AFilterKeepsOnlyTheMatchingWorkflow(string field)
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AFilterKeepsOnlyTheMatchingWorkflow(db, SetColumnAsync, field);
+    }
+
+    [Fact]
+    public async Task ListWorkflows_AWorkflowIdPrefixMatchesPercentUnderscoreAndBackslashLiterally()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AWorkflowIdPrefixMatchesPercentUnderscoreAndBackslashLiterally(db);
+    }
+
+    [Fact]
+    public async Task ListWorkflows_QueuesOnlyKeepsTheActiveQueuedWorkflows()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.QueuesOnlyKeepsTheActiveQueuedWorkflows(db, SetColumnAsync);
+    }
+
+    [Fact]
+    public async Task ListWorkflows_EmptyFilterListsFilterNothing()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.EmptyFilterListsFilterNothing(db);
+    }
 }

@@ -243,6 +243,10 @@ public sealed class SqliteWorkflowDao : WorkflowDao
             new { WorkflowId = workflowId, OwnerXid = ownerXid }, cancellationToken: ct)) > 0;
     }
 
+    // The stored text of the active states, which a QueuesOnly list keeps when it has no state filter.
+    private static readonly string[] ActiveStatuses =
+        Enum.GetValues<WorkflowState>().Where(s => s.IsActive()).Select(s => s.ToDbString()).ToArray();
+
     public override async Task<IReadOnlyList<WorkflowStatus>> ListWorkflowsAsync(ListWorkflowsInput input, CancellationToken ct = default)
     {
         var sql = new System.Text.StringBuilder($"SELECT {WorkflowStatusColumns} FROM workflow_status WHERE 1=1");
@@ -273,6 +277,71 @@ public sealed class SqliteWorkflowDao : WorkflowDao
         {
             sql.Append(" AND created_at <= @EndTime");
             parameters.Add("EndTime", input.EndTime.Value.ToUnixTimeMilliseconds());
+        }
+        if (input.ApplicationVersion?.Count > 0)
+        {
+            var versions = input.ApplicationVersion.Select((v, i) => { parameters.Add($"av{i}", v); return $"@av{i}"; });
+            sql.Append(" AND application_version IN (" + string.Join(',', versions) + ")");
+        }
+        if (input.ExecutorIds?.Count > 0)
+        {
+            var executors = input.ExecutorIds.Select((e, i) => { parameters.Add($"ex{i}", e); return $"@ex{i}"; });
+            sql.Append(" AND executor_id IN (" + string.Join(',', executors) + ")");
+        }
+        if (input.WorkflowIdPrefix?.Count > 0)
+        {
+            // A prefix is compared exactly: byte for byte (COLLATE BINARY), with no LIKE wildcards and no case folding,
+            // as on PostgreSQL. The prefixes travel as one JSON array through json_each, as in SqliteSchedulesDao, so
+            // their number never reaches SQLite's expression depth limit.
+            sql.Append(" AND EXISTS (SELECT 1 FROM json_each(@WorkflowIdPrefixes) AS p"
+                + " WHERE substr(workflow_uuid, 1, length(p.value)) = p.value COLLATE BINARY)");
+            parameters.Add("WorkflowIdPrefixes", System.Text.Json.JsonSerializer.Serialize(input.WorkflowIdPrefix));
+        }
+        if (input.AuthenticatedUser?.Count > 0)
+        {
+            var users = input.AuthenticatedUser.Select((u, i) => { parameters.Add($"au{i}", u); return $"@au{i}"; });
+            sql.Append(" AND authenticated_user IN (" + string.Join(',', users) + ")");
+        }
+        if (input.ClassName is not null)
+        {
+            sql.Append(" AND class_name = @ClassName");
+            parameters.Add("ClassName", input.ClassName);
+        }
+        if (input.InstanceName is not null)
+        {
+            sql.Append(" AND config_name = @InstanceName");
+            parameters.Add("InstanceName", input.InstanceName);
+        }
+        if (input.QueueName?.Count > 0)
+        {
+            var queues = input.QueueName.Select((q, i) => { parameters.Add($"qn{i}", q); return $"@qn{i}"; });
+            sql.Append(" AND queue_name IN (" + string.Join(',', queues) + ")");
+        }
+        if (input.ForkedFrom?.Count > 0)
+        {
+            var sources = input.ForkedFrom.Select((f, i) => { parameters.Add($"ff{i}", f); return $"@ff{i}"; });
+            sql.Append(" AND forked_from IN (" + string.Join(',', sources) + ")");
+        }
+        if (input.ParentWorkflowId?.Count > 0)
+        {
+            var parents = input.ParentWorkflowId.Select((p, i) => { parameters.Add($"pw{i}", p); return $"@pw{i}"; });
+            sql.Append(" AND parent_workflow_id IN (" + string.Join(',', parents) + ")");
+        }
+        if (input.WasForkedFrom.HasValue)
+        {
+            sql.Append(" AND was_forked_from = @WasForkedFrom");
+            parameters.Add("WasForkedFrom", input.WasForkedFrom.Value ? 1 : 0);
+        }
+        if (input.HasParent.HasValue)
+            sql.Append(input.HasParent.Value ? " AND parent_workflow_id IS NOT NULL" : " AND parent_workflow_id IS NULL");
+        if (input.QueuesOnly == true)
+        {
+            sql.Append(" AND queue_name IS NOT NULL");
+            if (!(input.Status?.Count > 0))
+            {
+                var active = ActiveStatuses.Select((a, i) => { parameters.Add($"as{i}", a); return $"@as{i}"; });
+                sql.Append(" AND status IN (" + string.Join(',', active) + ")");
+            }
         }
 
         sql.Append(input.SortDesc == false ? " ORDER BY created_at ASC" : " ORDER BY created_at DESC");
