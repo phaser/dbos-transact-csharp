@@ -168,11 +168,16 @@ internal static class SchedulerServiceTests
         scheduler.Start();
 
         // Let it fire at least once.
-        await SchedulerTestHelper.WaitForAsync(async () =>
+        var fired = await SchedulerTestHelper.WaitForAsync(async () =>
         {
             var s = await db.GetScheduleAsync("sched-deactivate");
             return s?.LastFiredAt is not null;
         }, TimeSpan.FromSeconds(4), TimeSpan.FromMilliseconds(100));
+
+        Assert.True(fired, "Expected last_fired_at to be set within 4 seconds, before the schedule is paused");
+        // The scheduler starts the workflow before it writes last_fired_at, so the fire's row is already there.
+        Assert.True(await CountFiresAsync(db, "sched-sched-deactivate-") > 0,
+            "Expected at least one fire to be recorded before the schedule is paused");
 
         await db.PauseScheduleAsync("sched-deactivate"); // sets status = PAUSED → IsActive = false
         // Wait two polling intervals to ensure the runner is canceled.
