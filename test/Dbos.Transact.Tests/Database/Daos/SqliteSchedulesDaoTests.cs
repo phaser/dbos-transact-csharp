@@ -138,6 +138,13 @@ public sealed class SqliteSchedulesDaoTests : IAsyncLifetime, IDisposable
     }
 
     [Fact]
+    public async Task APrefixMatchesCaseSensitivelyAndAPercentLiterally()
+    {
+        await using var db = await CreateAsync();
+        await SchedulesDaoTests.APrefixMatchesCaseSensitivelyAndAPercentLiterally(db);
+    }
+
+    [Fact]
     public async Task NoPrefixesAndAnEmptyPrefixListEverySchedule()
     {
         await using var db = await CreateAsync();
