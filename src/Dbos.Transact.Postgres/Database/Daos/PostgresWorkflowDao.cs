@@ -325,6 +325,23 @@ public sealed class PostgresWorkflowDao : WorkflowDao
             sql.Append(" AND config_name = @InstanceName");
             parameters.Add("InstanceName", input.InstanceName);
         }
+        if (input.ForkedFrom?.Count > 0)
+        {
+            sql.Append(" AND forked_from = ANY(@ForkedFrom)");
+            parameters.Add("ForkedFrom", input.ForkedFrom.ToArray());
+        }
+        if (input.ParentWorkflowId?.Count > 0)
+        {
+            sql.Append(" AND parent_workflow_id = ANY(@ParentWorkflowId)");
+            parameters.Add("ParentWorkflowId", input.ParentWorkflowId.ToArray());
+        }
+        if (input.WasForkedFrom.HasValue)
+        {
+            sql.Append(" AND was_forked_from = @WasForkedFrom");
+            parameters.Add("WasForkedFrom", input.WasForkedFrom.Value);
+        }
+        if (input.HasParent.HasValue)
+            sql.Append(input.HasParent.Value ? " AND parent_workflow_id IS NOT NULL" : " AND parent_workflow_id IS NULL");
         if (input.QueuesOnly == true)
         {
             sql.Append(" AND queue_name IS NOT NULL");

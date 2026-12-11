@@ -316,6 +316,23 @@ public sealed class SqliteWorkflowDao : WorkflowDao
             var queues = input.QueueName.Select((q, i) => { parameters.Add($"qn{i}", q); return $"@qn{i}"; });
             sql.Append(" AND queue_name IN (" + string.Join(',', queues) + ")");
         }
+        if (input.ForkedFrom?.Count > 0)
+        {
+            var sources = input.ForkedFrom.Select((f, i) => { parameters.Add($"ff{i}", f); return $"@ff{i}"; });
+            sql.Append(" AND forked_from IN (" + string.Join(',', sources) + ")");
+        }
+        if (input.ParentWorkflowId?.Count > 0)
+        {
+            var parents = input.ParentWorkflowId.Select((p, i) => { parameters.Add($"pw{i}", p); return $"@pw{i}"; });
+            sql.Append(" AND parent_workflow_id IN (" + string.Join(',', parents) + ")");
+        }
+        if (input.WasForkedFrom.HasValue)
+        {
+            sql.Append(" AND was_forked_from = @WasForkedFrom");
+            parameters.Add("WasForkedFrom", input.WasForkedFrom.Value ? 1 : 0);
+        }
+        if (input.HasParent.HasValue)
+            sql.Append(input.HasParent.Value ? " AND parent_workflow_id IS NOT NULL" : " AND parent_workflow_id IS NULL");
         if (input.QueuesOnly == true)
         {
             sql.Append(" AND queue_name IS NOT NULL");
