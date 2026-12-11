@@ -261,7 +261,7 @@ public sealed class SqliteWorkflowDao : WorkflowDao
         }
         if (input.Status?.Count > 0)
         {
-            var statuses = input.Status.Select((s, i) => { parameters.Add($"st{i}", s.ToString()); return $"@st{i}"; });
+            var statuses = input.Status.Select((s, i) => { parameters.Add($"st{i}", s.ToDbString()); return $"@st{i}"; });
             sql.Append(" AND status IN (" + string.Join(',', statuses) + ")");
         }
         if (input.StartTime.HasValue)

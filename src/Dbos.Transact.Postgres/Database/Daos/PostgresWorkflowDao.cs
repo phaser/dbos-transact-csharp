@@ -272,7 +272,7 @@ public sealed class PostgresWorkflowDao : WorkflowDao
         if (input.Status?.Count > 0)
         {
             sql.Append(" AND status = ANY(@Status)");
-            parameters.Add("Status", input.Status.Select(s => s.ToString()).ToArray());
+            parameters.Add("Status", input.Status.Select(s => s.ToDbString()).ToArray());
         }
         if (input.StartTime.HasValue)
         {

@@ -1,0 +1,70 @@
+using Dbos.Transact.Database;
+using Dbos.Transact.Migrations;
+using Dbos.Transact.Postgres.Database;
+using Dbos.Transact.Tests.Fixtures;
+using Dbos.Transact.Workflow;
+using Npgsql;
+
+namespace Dbos.Transact.Tests.Database.Daos;
+
+[Collection("Postgres")]
+public sealed class PostgresWorkflowDaoTests : IClassFixture<PostgresFixture>
+{
+    // Each test gets its own schema, so the workflows of one test never show in the list of another.
+    // xUnit makes a new instance per test, so this differs per test.
+    private readonly string _schema = $"dbos_wf_dao_pg_test_{Guid.NewGuid():N}";
+
+    private readonly PostgresFixture _fixture;
+
+    public PostgresWorkflowDaoTests(PostgresFixture fixture)
+    {
+        _fixture = fixture;
+    }
+
+    private async Task<SystemDatabase> CreateAsync()
+    {
+        await using var conn = new NpgsqlConnection(_fixture.ConnectionString);
+        var mgr = new MigrationManager(conn, MigrationManager.SqlDialect.Postgres, _schema);
+        await mgr.RunAsync();
+        return new PostgresSystemDatabase(_fixture.ConnectionString, _schema);
+    }
+
+    private async Task SetStoredStateAsync(string workflowId, WorkflowState state)
+    {
+        await using var conn = new NpgsqlConnection(_fixture.ConnectionString);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"UPDATE \"{_schema}\".workflow_status SET status = @Status WHERE workflow_uuid = @WorkflowId";
+        cmd.Parameters.AddWithValue("Status", state.ToDbString());
+        cmd.Parameters.AddWithValue("WorkflowId", workflowId);
+        Assert.Equal(1, await cmd.ExecuteNonQueryAsync());
+    }
+
+    [Fact]
+    public async Task ListWorkflows_AFilterByOneStateListsExactlyItsWorkflows()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AFilterByOneStateListsExactlyItsWorkflows(db, SetStoredStateAsync);
+    }
+
+    [Fact]
+    public async Task ListWorkflows_AFilterByTwoStatesListsTheWorkflowsOfBoth()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AFilterByTwoStatesListsTheWorkflowsOfBoth(db, SetStoredStateAsync);
+    }
+
+    [Fact]
+    public async Task ListWorkflows_AFilterByMaxRecoveryAttemptsExceededListsItsWorkflow()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AFilterByMaxRecoveryAttemptsExceededListsItsWorkflow(db, SetStoredStateAsync);
+    }
+
+    [Fact]
+    public async Task ListWorkflows_NoStateFilterListsEveryWorkflow()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.NoStateFilterListsEveryWorkflow(db, SetStoredStateAsync);
+    }
+}
