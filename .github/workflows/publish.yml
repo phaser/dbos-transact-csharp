@@ -26,7 +26,17 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          # SDK 10 builds Dbos.Transact.slnx (SDK 8 cannot read .slnx: MSB4068). The 8.0 install
+          # brings the .NET 8 runtime that the net8.0 test projects run on.
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Show .NET SDK and runtimes
+        run: |
+          dotnet --version
+          dotnet --list-sdks
+          dotnet --list-runtimes
 
       - name: Restore
         run: dotnet restore
