@@ -97,6 +97,9 @@ public sealed class AdminServer : IAsyncDisposable
             }
             catch (ObjectDisposedException) { return; }
             catch (HttpListenerException) { return; }
+            // A stop that lands after the loop's cancellation check and before its wait: the stopped listener refuses
+            // the wait ("Please call the Start() method"). That is the end of the loop, not a fault (#97).
+            catch (InvalidOperationException) when (!_listener.IsListening) { return; }
 
             // Handle each request on its own task to allow concurrency.
             _ = Task.Run(() => HandleSafelyAsync(context, ct), ct);
