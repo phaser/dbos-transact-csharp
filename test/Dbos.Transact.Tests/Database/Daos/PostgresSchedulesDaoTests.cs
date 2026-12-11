@@ -137,6 +137,34 @@ public sealed class PostgresSchedulesDaoTests : IClassFixture<PostgresFixture>
     }
 
     [Fact]
+    public async Task AListMatchesTheScheduleOfTheLastOf1024Prefixes()
+    {
+        await using var db = await CreateAsync();
+        await SchedulesDaoTests.AListMatchesTheScheduleOfTheLastOf1024Prefixes(db);
+    }
+
+    [Fact]
+    public async Task APrefixMatchesAnUnderscoreAndABackslashLiterally()
+    {
+        await using var db = await CreateAsync();
+        await SchedulesDaoTests.APrefixMatchesAnUnderscoreAndABackslashLiterally(db);
+    }
+
+    [Fact]
+    public async Task NoPrefixesAndAnEmptyPrefixListEverySchedule()
+    {
+        await using var db = await CreateAsync();
+        await SchedulesDaoTests.NoPrefixesAndAnEmptyPrefixListEverySchedule(db);
+    }
+
+    [Fact]
+    public async Task PrefixesAndAStatusFilterBothApply()
+    {
+        await using var db = await CreateAsync();
+        await SchedulesDaoTests.PrefixesAndAStatusFilterBothApply(db);
+    }
+
+    [Fact]
     public async Task PauseAndResume_ChangesStatus()
     {
         await using var db = await CreateAsync();

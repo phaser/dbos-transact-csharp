@@ -1,5 +1,6 @@
 using System.Data;
 using System.Data.Common;
+using System.Text.Json;
 using Dapper;
 using Dbos.Transact.Database.Daos;
 using Dbos.Transact.Json;
@@ -146,15 +147,11 @@ public sealed class SqliteSchedulesDao : SchedulesDao
         }
         if (scheduleNamePrefixes is { Count: > 0 })
         {
-            sql.Append(" AND (");
-            for (int i = 0; i < scheduleNamePrefixes.Count; i++)
-            {
-                if (i > 0) sql.Append(" OR ");
-                sql.Append("schedule_name LIKE @Prefix").Append(i).Append(" ESCAPE '\\'");
-                var escaped = scheduleNamePrefixes[i].Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%";
-                parameters.Add(string.Concat("Prefix", i.ToString(System.Globalization.CultureInfo.InvariantCulture)), escaped);
-            }
-            sql.Append(')');
+            // The prefixes travel as one JSON array and are matched through json_each, a flat set whatever their number:
+            // one OR term per prefix would pass SQLite's expression depth limit (1000) and fail the list.
+            sql.Append(" AND EXISTS (SELECT 1 FROM json_each(@Prefixes) AS p WHERE schedule_name LIKE p.value ESCAPE '\\')");
+            parameters.Add("Prefixes", JsonSerializer.Serialize(scheduleNamePrefixes.Select(
+                prefix => prefix.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%")));
         }
 
         await using var connection = _connectionFactory();

@@ -142,15 +142,11 @@ public sealed class PostgresSchedulesDao : SchedulesDao
         }
         if (scheduleNamePrefixes is { Count: > 0 })
         {
-            sql.Append(" AND (");
-            for (int i = 0; i < scheduleNamePrefixes.Count; i++)
-            {
-                if (i > 0) sql.Append(" OR ");
-                sql.Append("schedule_name LIKE @Prefix").Append(i);
-                var escaped = scheduleNamePrefixes[i].Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%";
-                parameters.Add(string.Concat("Prefix", i.ToString(System.Globalization.CultureInfo.InvariantCulture)), escaped);
-            }
-            sql.Append(')');
+            // The prefixes travel as one array parameter, as the statuses and workflow names do. LIKE ANY takes no
+            // ESCAPE clause, so the escape is PostgreSQL's default, the backslash, as with one LIKE per prefix.
+            sql.Append(" AND schedule_name LIKE ANY(@Prefixes)");
+            parameters.Add("Prefixes", scheduleNamePrefixes.Select(
+                prefix => prefix.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%").ToArray());
         }
 
         await using var connection = _connectionFactory();
