@@ -96,6 +96,13 @@ public sealed class SqliteWorkflowDaoTests : IAsyncLifetime, IDisposable
     }
 
     [Fact]
+    public async Task ListWorkflows_LoadOutputDecidesWhetherOutputAndErrorAreListed()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.LoadOutputDecidesWhetherOutputAndErrorAreListed(db, SetColumnAsync);
+    }
+
+    [Fact]
     public async Task ListWorkflows_EmptyFilterListsFilterNothing()
     {
         await using var db = await CreateAsync();

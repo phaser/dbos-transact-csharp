@@ -130,6 +130,38 @@ internal static class WorkflowDaoTests
         Assert.Equal(["one-1", "two-1"], await ListIdsWhereAsync(db, input));
     }
 
+    // LoadOutput false lists no output and no error; null (the default) and true list both. A list never carries the
+    // input (Input is not filled from the stored inputs), whatever LoadInput says.
+    public static async Task LoadOutputDecidesWhetherOutputAndErrorAreListed(SystemDatabase db, Func<string, string, object?, Task> setColumn)
+    {
+        await db.InitWorkflowStatusAsync(Pending("done-1"), maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
+        await db.InitWorkflowStatusAsync(Pending("failed-1"), maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
+        await setColumn("done-1", "inputs", "[1]");
+        await setColumn("done-1", "output", "\"the result\"");
+        await setColumn("failed-1", "error", "the error");
+
+        foreach (bool? loadOutput in new bool?[] { null, true })
+        {
+            var listed = await ListByIdAsync(db, new ListWorkflowsInput() with { LoadOutput = loadOutput });
+            Assert.Equal("\"the result\"", listed["done-1"].Output);
+            Assert.Equal("the error", listed["failed-1"].Error?.SerializedError);
+        }
+
+        foreach (bool? loadInput in new bool?[] { null, true, false })
+        {
+            var listed = await ListByIdAsync(db, new ListWorkflowsInput() with { LoadInput = loadInput, LoadOutput = false });
+            Assert.All(listed.Values, w =>
+            {
+                Assert.Null(w.Input);
+                Assert.Null(w.Output);
+                Assert.Null(w.Error);
+            });
+        }
+    }
+
+    private static async Task<Dictionary<string, WorkflowStatus>> ListByIdAsync(SystemDatabase db, ListWorkflowsInput input) =>
+        (await db.ListWorkflowsAsync(input)).ToDictionary(w => w.WorkflowId!, StringComparer.Ordinal);
+
     private static async Task<List<string>> ListIdsWhereAsync(SystemDatabase db, ListWorkflowsInput input) =>
         (await db.ListWorkflowsAsync(input)).Select(w => w.WorkflowId!).Order(StringComparer.Ordinal).ToList();
 
