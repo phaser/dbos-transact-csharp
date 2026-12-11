@@ -89,7 +89,8 @@ public sealed class SqliteWorkflowDao : WorkflowDao
     }
 
     // SQLite does not support schemas — column aliases match the Postgres DAO for consistency
-    private const string WorkflowStatusColumns = """
+    // Every column but the payloads (inputs, output, error): a list selects those only as asked (#96).
+    private const string WorkflowStatusSummaryColumns = """
         workflow_uuid AS WorkflowId,
         status AS Status,
         name AS WorkflowName,
@@ -98,9 +99,6 @@ public sealed class SqliteWorkflowDao : WorkflowDao
         authenticated_user AS AuthenticatedUser,
         assumed_role AS AssumedRole,
         authenticated_roles AS AuthenticatedRoles,
-        inputs AS Inputs,
-        output AS Output,
-        error AS Error,
         executor_id AS ExecutorId,
         created_at AS CreatedAt,
         updated_at AS UpdatedAt,
@@ -120,6 +118,15 @@ public sealed class SqliteWorkflowDao : WorkflowDao
         delay_until_epoch_ms AS DelayUntilEpochMs,
         serialization AS Serialization
         """;
+
+    private const string WorkflowStatusColumns =
+        WorkflowStatusSummaryColumns + ", inputs AS Inputs, output AS Output, error AS Error";
+
+    // A list never selects inputs, since it does not fill Input from them (#105); it selects output and error
+    // unless LoadOutput is false.
+    private static string ListColumns(ListWorkflowsInput input) => input.LoadOutput == false
+        ? WorkflowStatusSummaryColumns
+        : WorkflowStatusSummaryColumns + ", output AS Output, error AS Error";
 
     // ── Core operations ───────────────────────────────────────────────────────
 
@@ -249,7 +256,7 @@ public sealed class SqliteWorkflowDao : WorkflowDao
 
     public override async Task<IReadOnlyList<WorkflowStatus>> ListWorkflowsAsync(ListWorkflowsInput input, CancellationToken ct = default)
     {
-        var sql = new System.Text.StringBuilder($"SELECT {WorkflowStatusColumns} FROM workflow_status WHERE 1=1");
+        var sql = new System.Text.StringBuilder($"SELECT {ListColumns(input)} FROM workflow_status WHERE 1=1");
         var parameters = new DynamicParameters();
 
         // SQLite does not support ANY(@array) — use IN with individual params

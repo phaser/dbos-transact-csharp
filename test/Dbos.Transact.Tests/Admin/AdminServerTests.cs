@@ -201,6 +201,39 @@ public sealed class AdminServerTests : IAsyncLifetime, IDisposable
         Assert.Empty(exceededDoc.RootElement.EnumerateArray());
     }
 
+    // /queues asks for no output (LoadOutput false, as the Java admin server), so it lists a queued workflow without its
+    // output and error, while /workflows lists both (#96).
+    [Fact]
+    public async Task ListQueuedWorkflows_ListsNoOutputAndNoError_ListWorkflowsListsBoth()
+    {
+        var id = await SeedWorkflowAsync("WfQueued");
+        await using (var conn = new SqliteConnection(_fixture.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE workflow_status SET queue_name = 'q', status = 'ENQUEUED', output = '\"the result\"', error = 'the error' WHERE workflow_uuid = @Id";
+            cmd.Parameters.AddWithValue("@Id", id);
+            Assert.Equal(1, await cmd.ExecuteNonQueryAsync());
+        }
+
+        var queued = await _http!.PostAsJsonAsync("/queues", new ListQueuedWorkflowsRequest(
+            null, null, null, null, null, null, null, null, null, null, null));
+        Assert.Equal(HttpStatusCode.OK, queued.StatusCode);
+        using var queuedDoc = JsonDocument.Parse(await queued.Content.ReadAsStringAsync());
+        var listedQueued = Assert.Single(queuedDoc.RootElement.EnumerateArray());
+        Assert.Equal(id, listedQueued.GetProperty("WorkflowUUID").GetString());
+        Assert.Equal(JsonValueKind.Null, listedQueued.GetProperty("Output").ValueKind);
+        Assert.Equal(JsonValueKind.Null, listedQueued.GetProperty("Error").ValueKind);
+
+        var all = await _http!.PostAsJsonAsync("/workflows", new ListWorkflowsRequest(
+            null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
+        Assert.Equal(HttpStatusCode.OK, all.StatusCode);
+        using var allDoc = JsonDocument.Parse(await all.Content.ReadAsStringAsync());
+        var listed = Assert.Single(allDoc.RootElement.EnumerateArray());
+        Assert.Contains("the result", listed.GetProperty("Output").GetString(), StringComparison.Ordinal);
+        Assert.Contains("the error", listed.GetProperty("Error").GetString(), StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task GetWorkflow_ExistingId_Returns200()
     {
