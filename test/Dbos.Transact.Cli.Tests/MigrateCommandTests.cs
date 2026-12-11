@@ -44,7 +44,7 @@ public class MigrateCommandTests
 [Collection("Postgres")]
 public sealed class PostgresMigrateCommandTests : IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _container = new PostgreSqlBuilder()
+    private readonly PostgreSqlContainer _container = new PostgreSqlBuilder("postgres:15.1")
         .WithDatabase("dbos_test")
         .WithUsername("dbos")
         .WithPassword("dbos")

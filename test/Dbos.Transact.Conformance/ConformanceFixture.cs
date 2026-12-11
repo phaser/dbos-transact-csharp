@@ -12,7 +12,7 @@ public sealed class ConformanceFixture : IAsyncLifetime
 {
     internal const string Schema = "dbos_conformance";
 
-    private readonly PostgreSqlContainer _container = new PostgreSqlBuilder()
+    private readonly PostgreSqlContainer _container = new PostgreSqlBuilder("postgres:15.1")
         .WithDatabase("dbos_conformance")
         .WithUsername("dbos")
         .WithPassword("dbos")
