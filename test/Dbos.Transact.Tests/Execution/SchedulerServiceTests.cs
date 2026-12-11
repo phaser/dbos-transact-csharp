@@ -109,7 +109,7 @@ public sealed class SqliteSchedulerServiceTests : IAsyncLifetime, IDisposable
         await using var scheduler = new SchedulerService(executor, db, pollingInterval: TimeSpan.FromMilliseconds(200));
         scheduler.Start();
 
-        // Within 4 seconds, expect a workflow_status row whose name matches and last_fired_at to be set.
+        // Within 4 seconds, expect a workflow_status row whose name matches.
         var fired = await SchedulerTestHelper.WaitForAsync(async () =>
         {
             var rows = await db.ListWorkflowsAsync(new ListWorkflowsInput(
@@ -126,8 +126,14 @@ public sealed class SqliteSchedulerServiceTests : IAsyncLifetime, IDisposable
 
         Assert.True(fired, "Expected at least one fire within 4 seconds");
 
-        var refreshed = await db.GetScheduleAsync("sched-fires");
-        Assert.NotNull(refreshed!.LastFiredAt);
+        // The scheduler starts the workflow before it writes last_fired_at, so the row can appear first: wait for both.
+        var updated = await SchedulerTestHelper.WaitForAsync(async () =>
+        {
+            var refreshed = await db.GetScheduleAsync("sched-fires");
+            return refreshed?.LastFiredAt is not null;
+        }, TimeSpan.FromSeconds(4), TimeSpan.FromMilliseconds(100));
+
+        Assert.True(updated, "Expected last_fired_at to be set within 4 seconds of the first fire");
     }
 
     [Fact]
