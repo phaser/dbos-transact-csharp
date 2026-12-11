@@ -11,6 +11,8 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.SemanticKernel.Abstractions" />
     <PackageReference Include="Microsoft.SemanticKernel.Core" />
+    <!-- Lifts Semantic Kernel's transitive System.Text.Json 10.0.6 (GHSA-jhxf-6qff-p2jg) to the central fixed version. -->
+    <PackageReference Include="System.Text.Json" />
     <!--
       Microsoft.Extensions.DependencyInjection.Abstractions is consumed transitively
       from Semantic Kernel (which pins it ≥ 10.0.6 today). We deliberately avoid an

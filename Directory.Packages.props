@@ -10,7 +10,7 @@
     <PackageVersion Include="Cronos" Version="0.10.0" />
     <PackageVersion Include="Dapper" Version="2.1.35" />
     <PackageVersion Include="Npgsql" Version="9.0.3" />
-    <PackageVersion Include="Microsoft.Data.Sqlite" Version="9.0.4" />
+    <PackageVersion Include="Microsoft.Data.Sqlite" Version="9.0.23" />
     <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="9.0.4" />
     <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="9.0.4" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="9.0.4" />
@@ -23,12 +23,14 @@
     <PackageVersion Include="System.CommandLine" Version="2.0.7" />
     <PackageVersion Include="Microsoft.SemanticKernel.Abstractions" Version="1.75.0" />
     <PackageVersion Include="Microsoft.SemanticKernel.Core" Version="1.75.0" />
+    <!-- Semantic Kernel brings System.Text.Json 10.0.6 (GHSA-jhxf-6qff-p2jg); Dbos.Transact.SemanticKernel pins the fix. -->
+    <PackageVersion Include="System.Text.Json" Version="10.0.16" />
   </ItemGroup>
 
   <!-- Packaging tooling (PrivateAssets=All — build-time only) -->
   <ItemGroup>
     <PackageVersion Include="MinVer" Version="5.0.0" />
-    <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="8.0.0" />
+    <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="10.0.404" />
   </ItemGroup>
 
   <!-- Test infrastructure -->
