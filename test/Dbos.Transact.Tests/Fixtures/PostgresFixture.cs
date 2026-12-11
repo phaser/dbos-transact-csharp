@@ -8,7 +8,7 @@ namespace Dbos.Transact.Tests.Fixtures;
 /// </summary>
 public sealed class PostgresFixture : IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _container = new PostgreSqlBuilder()
+    private readonly PostgreSqlContainer _container = new PostgreSqlBuilder("postgres:15.1")
         .WithDatabase("dbos_test")
         .WithUsername("dbos")
         .WithPassword("dbos")
