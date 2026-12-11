@@ -34,6 +34,19 @@ internal static class SchedulesDaoTests
         Assert.Equal(["a_b-1", @"c\d-1"], Names(await db.ListSchedulesAsync(scheduleNamePrefixes: ["a_b", @"c\d"])));
     }
 
+    // A prefix matches case-sensitively on both backends (SQLite's LIKE folds ASCII case), and "%" in it is a character.
+    public static async Task APrefixMatchesCaseSensitivelyAndAPercentLiterally(SystemDatabase db)
+    {
+        await db.CreateScheduleAsync(Schedule("Ab-1"));
+        await db.CreateScheduleAsync(Schedule("ab-1"));
+        await db.CreateScheduleAsync(Schedule("A%c-1"));
+        await db.CreateScheduleAsync(Schedule("Axc-1"));
+
+        Assert.Equal(["Ab-1"], Names(await db.ListSchedulesAsync(scheduleNamePrefixes: ["Ab"])));
+        Assert.Equal(["ab-1"], Names(await db.ListSchedulesAsync(scheduleNamePrefixes: ["ab"])));
+        Assert.Equal(["A%c-1"], Names(await db.ListSchedulesAsync(scheduleNamePrefixes: ["A%c"])));
+    }
+
     // No prefixes is no filter, and an empty prefix matches every name.
     public static async Task NoPrefixesAndAnEmptyPrefixListEverySchedule(SystemDatabase db)
     {
