@@ -1,0 +1,64 @@
+using Dbos.Transact.Database;
+using Dbos.Transact.Migrations;
+using Dbos.Transact.Sqlite.Database;
+using Dbos.Transact.Tests.Fixtures;
+using Dbos.Transact.Workflow;
+using Microsoft.Data.Sqlite;
+
+namespace Dbos.Transact.Tests.Database.Daos;
+
+public sealed class SqliteWorkflowDaoTests : IAsyncLifetime, IDisposable
+{
+    private readonly SqliteFixture _fixture = new(SqliteFixture.Mode.File);
+
+    public Task InitializeAsync() => _fixture.InitializeAsync();
+    public Task DisposeAsync() => _fixture.DisposeAsync();
+    public void Dispose() { _fixture.Dispose(); GC.SuppressFinalize(this); }
+
+    private async Task<SystemDatabase> CreateAsync()
+    {
+        await using var conn = new SqliteConnection(_fixture.ConnectionString);
+        var mgr = new MigrationManager(conn, MigrationManager.SqlDialect.Sqlite);
+        await mgr.RunAsync();
+        return new SqliteSystemDatabase(_fixture.ConnectionString);
+    }
+
+    private async Task SetStoredStateAsync(string workflowId, WorkflowState state)
+    {
+        await using var conn = new SqliteConnection(_fixture.ConnectionString);
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE workflow_status SET status = @Status WHERE workflow_uuid = @WorkflowId";
+        cmd.Parameters.AddWithValue("@Status", state.ToDbString());
+        cmd.Parameters.AddWithValue("@WorkflowId", workflowId);
+        Assert.Equal(1, await cmd.ExecuteNonQueryAsync());
+    }
+
+    [Fact]
+    public async Task ListWorkflows_AFilterByOneStateListsExactlyItsWorkflows()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AFilterByOneStateListsExactlyItsWorkflows(db, SetStoredStateAsync);
+    }
+
+    [Fact]
+    public async Task ListWorkflows_AFilterByTwoStatesListsTheWorkflowsOfBoth()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AFilterByTwoStatesListsTheWorkflowsOfBoth(db, SetStoredStateAsync);
+    }
+
+    [Fact]
+    public async Task ListWorkflows_AFilterByMaxRecoveryAttemptsExceededListsItsWorkflow()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AFilterByMaxRecoveryAttemptsExceededListsItsWorkflow(db, SetStoredStateAsync);
+    }
+
+    [Fact]
+    public async Task ListWorkflows_NoStateFilterListsEveryWorkflow()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.NoStateFilterListsEveryWorkflow(db, SetStoredStateAsync);
+    }
+}
