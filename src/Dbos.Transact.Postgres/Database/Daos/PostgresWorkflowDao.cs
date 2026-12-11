@@ -289,6 +289,16 @@ public sealed class PostgresWorkflowDao : WorkflowDao
             sql.Append(" AND queue_name = ANY(@QueueName)");
             parameters.Add("QueueName", input.QueueName.ToArray());
         }
+        if (input.ApplicationVersion?.Count > 0)
+        {
+            sql.Append(" AND application_version = ANY(@ApplicationVersion)");
+            parameters.Add("ApplicationVersion", input.ApplicationVersion.ToArray());
+        }
+        if (input.ExecutorIds?.Count > 0)
+        {
+            sql.Append(" AND executor_id = ANY(@ExecutorIds)");
+            parameters.Add("ExecutorIds", input.ExecutorIds.ToArray());
+        }
 
         sql.Append(input.SortDesc == false ? " ORDER BY created_at ASC" : " ORDER BY created_at DESC");
 

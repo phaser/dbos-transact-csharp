@@ -274,6 +274,16 @@ public sealed class SqliteWorkflowDao : WorkflowDao
             sql.Append(" AND created_at <= @EndTime");
             parameters.Add("EndTime", input.EndTime.Value.ToUnixTimeMilliseconds());
         }
+        if (input.ApplicationVersion?.Count > 0)
+        {
+            var versions = input.ApplicationVersion.Select((v, i) => { parameters.Add($"av{i}", v); return $"@av{i}"; });
+            sql.Append(" AND application_version IN (" + string.Join(',', versions) + ")");
+        }
+        if (input.ExecutorIds?.Count > 0)
+        {
+            var executors = input.ExecutorIds.Select((e, i) => { parameters.Add($"ex{i}", e); return $"@ex{i}"; });
+            sql.Append(" AND executor_id IN (" + string.Join(',', executors) + ")");
+        }
 
         sql.Append(input.SortDesc == false ? " ORDER BY created_at ASC" : " ORDER BY created_at DESC");
 
