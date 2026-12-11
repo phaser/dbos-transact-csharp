@@ -70,6 +70,36 @@ public sealed class WorkflowCommandTests : IAsyncLifetime, IDisposable
         Assert.Contains(id2, ids);
     }
 
+    // 'workflow list' asks for no output (LoadOutput false), so it prints output and error as null, while
+    // 'workflow get' reads the whole row and prints both (#96).
+    [Fact]
+    public async Task Workflow_List_PrintsNoOutputAndNoError_GetPrintsBoth()
+    {
+        var id = await SeedWorkflowAsync();
+        await using (var conn = new SqliteConnection(_fixture.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE workflow_status SET output = '\"the result\"', error = 'the error' WHERE workflow_uuid = @Id";
+            cmd.Parameters.AddWithValue("@Id", id);
+            Assert.Equal(1, await cmd.ExecuteNonQueryAsync());
+        }
+
+        var list = await CliRunner.RunAsync("workflow", "list", "--db-url", _fixture.ConnectionString);
+        Assert.True(list.ExitCode == 0, $"stderr={list.Stderr}");
+        using var listDoc = JsonDocument.Parse(list.Stdout);
+        var listed = Assert.Single(listDoc.RootElement.EnumerateArray());
+        Assert.Equal(id, listed.GetProperty("workflowId").GetString());
+        Assert.Equal(JsonValueKind.Null, listed.GetProperty("output").ValueKind);
+        Assert.Equal(JsonValueKind.Null, listed.GetProperty("error").ValueKind);
+
+        var get = await CliRunner.RunAsync("workflow", "get", id, "--db-url", _fixture.ConnectionString);
+        Assert.True(get.ExitCode == 0, $"stderr={get.Stderr}");
+        using var getDoc = JsonDocument.Parse(get.Stdout);
+        Assert.Equal("\"the result\"", getDoc.RootElement.GetProperty("output").GetString());
+        Assert.Equal("the error", getDoc.RootElement.GetProperty("error").GetProperty("serializedError").GetString());
+    }
+
     [Fact]
     public async Task Workflow_Get_ReturnsSpecificWorkflow()
     {
