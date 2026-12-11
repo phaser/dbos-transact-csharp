@@ -92,7 +92,8 @@ public sealed class PostgresWorkflowDao : WorkflowDao
             Serialization: Serialization);
     }
 
-    private const string WorkflowStatusColumns = """
+    // Every column but the payloads (inputs, output, error): a list selects those only as asked (#96).
+    private const string WorkflowStatusSummaryColumns = """
         workflow_uuid AS WorkflowId,
         status AS Status,
         name AS WorkflowName,
@@ -101,9 +102,6 @@ public sealed class PostgresWorkflowDao : WorkflowDao
         authenticated_user AS AuthenticatedUser,
         assumed_role AS AssumedRole,
         authenticated_roles AS AuthenticatedRoles,
-        inputs AS Inputs,
-        output AS Output,
-        error AS Error,
         executor_id AS ExecutorId,
         created_at AS CreatedAt,
         updated_at AS UpdatedAt,
@@ -123,6 +121,15 @@ public sealed class PostgresWorkflowDao : WorkflowDao
         delay_until_epoch_ms AS DelayUntilEpochMs,
         serialization AS Serialization
         """;
+
+    private const string WorkflowStatusColumns =
+        WorkflowStatusSummaryColumns + ", inputs AS Inputs, output AS Output, error AS Error";
+
+    // A list never selects inputs, since it does not fill Input from them (#105); it selects output and error
+    // unless LoadOutput is false.
+    private static string ListColumns(ListWorkflowsInput input) => input.LoadOutput == false
+        ? WorkflowStatusSummaryColumns
+        : WorkflowStatusSummaryColumns + ", output AS Output, error AS Error";
 
     // ── Core operations ───────────────────────────────────────────────────────
 
@@ -260,7 +267,7 @@ public sealed class PostgresWorkflowDao : WorkflowDao
         await using var connection = _connectionFactory();
         await connection.OpenAsync(ct);
 
-        var sql = new System.Text.StringBuilder($"SELECT {WorkflowStatusColumns} FROM {_schemaPrefix}workflow_status WHERE 1=1");
+        var sql = new System.Text.StringBuilder($"SELECT {ListColumns(input)} FROM {_schemaPrefix}workflow_status WHERE 1=1");
         var parameters = new DynamicParameters();
 
         if (input.WorkflowIds?.Count > 0)
