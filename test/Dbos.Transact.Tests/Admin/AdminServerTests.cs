@@ -141,6 +141,27 @@ public sealed class AdminServerTests : IAsyncLifetime, IDisposable
         Assert.Empty(ids!);
     }
 
+    // A stop that lands between the dispatch loop's cancellation check and its wait for a request (as when a launch
+    // fails right after the server starts) ends the loop quietly: disposing the server does not throw (#97).
+    [Fact]
+    public async Task Dispose_WhenTheListenerStopsBeforeTheLoopWaits_DoesNotThrow()
+    {
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = new AdminServer(GetFreePort(), _executor!, _db!);
+        server.BeforeGetContext = listener =>
+        {
+            if (stopped.Task.IsCompleted) return;
+            listener.Stop();
+            stopped.SetResult();
+        };
+        server.Start();
+        await stopped.Task;
+
+        var error = await Record.ExceptionAsync(async () => await server.DisposeAsync());
+
+        Assert.Null(error);
+    }
+
     // ── /workflows + /workflows/{id} ──────────────────────────────────────────
 
     [Fact]

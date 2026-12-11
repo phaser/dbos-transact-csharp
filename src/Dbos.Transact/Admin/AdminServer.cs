@@ -47,6 +47,12 @@ public sealed class AdminServer : IAsyncDisposable
         _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
     }
 
+    /// <summary>
+    /// Test seam: runs in the dispatch loop right before it waits for the next request, with the listener. Lets a test
+    /// stop the listener in the window between the loop's cancellation check and its wait, as a racing stop can.
+    /// </summary>
+    internal Action<HttpListener>? BeforeGetContext { get; set; }
+
     /// <summary>The base URI the server is listening on (only valid after <see cref="Start"/>).</summary>
     public Uri? BaseUri { get; private set; }
 
@@ -86,6 +92,7 @@ public sealed class AdminServer : IAsyncDisposable
             HttpListenerContext context;
             try
             {
+                BeforeGetContext?.Invoke(_listener);
                 context = await _listener.GetContextAsync().ConfigureAwait(false);
             }
             catch (ObjectDisposedException) { return; }
