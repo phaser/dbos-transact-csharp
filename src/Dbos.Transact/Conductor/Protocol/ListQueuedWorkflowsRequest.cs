@@ -85,7 +85,7 @@ public sealed class ListQueuedWorkflowsRequest : BaseMessage
         ArgumentNullException.ThrowIfNull(Body);
         return new ListWorkflowsInput(
             Body.WorkflowUuids,
-            Body.Status?.ConvertAll(Enum.Parse<WorkflowState>),
+            Body.Status?.ConvertAll(WorkflowStateExtensions.ParseRequestStatus),
             Body.StartTime is not null ? DateTimeOffset.Parse(Body.StartTime, CultureInfo.InvariantCulture) : null,
             Body.EndTime is not null ? DateTimeOffset.Parse(Body.EndTime, CultureInfo.InvariantCulture) : null,
             Body.WorkflowName,

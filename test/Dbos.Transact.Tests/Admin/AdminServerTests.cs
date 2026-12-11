@@ -161,6 +161,25 @@ public sealed class AdminServerTests : IAsyncLifetime, IDisposable
         Assert.Contains(id2, ids);
     }
 
+    // A client that sends the stored spelling of a state, as the other DBOS runtimes do, gets the filtered list.
+    [Fact]
+    public async Task ListWorkflows_StatusInTheStoredSpelling_FiltersTheList()
+    {
+        var id = await SeedWorkflowAsync("WfPending");
+
+        var pending = await _http!.PostAsJsonAsync("/workflows", new ListWorkflowsRequest(
+            null, null, null, null, null, "PENDING", null, null, null, null, null, null, null, null, null));
+        Assert.True(pending.StatusCode == HttpStatusCode.OK, $"HTTP {(int)pending.StatusCode}: {await pending.Content.ReadAsStringAsync()}");
+        using var pendingDoc = JsonDocument.Parse(await pending.Content.ReadAsStringAsync());
+        Assert.Equal([id], pendingDoc.RootElement.EnumerateArray().Select(e => e.GetProperty("WorkflowUUID").GetString()));
+
+        var exceeded = await _http!.PostAsJsonAsync("/workflows", new ListWorkflowsRequest(
+            null, null, null, null, null, "MAX_RECOVERY_ATTEMPTS_EXCEEDED", null, null, null, null, null, null, null, null, null));
+        Assert.True(exceeded.StatusCode == HttpStatusCode.OK, $"HTTP {(int)exceeded.StatusCode}: {await exceeded.Content.ReadAsStringAsync()}");
+        using var exceededDoc = JsonDocument.Parse(await exceeded.Content.ReadAsStringAsync());
+        Assert.Empty(exceededDoc.RootElement.EnumerateArray());
+    }
+
     [Fact]
     public async Task GetWorkflow_ExistingId_Returns200()
     {
