@@ -83,16 +83,18 @@ internal static class WorkflowDaoTests
         Assert.Equal(["match-1"], await ListIdsWhereAsync(db, input));
     }
 
-    // A workflow ID prefix is a literal: %, _ and \ in it match themselves, not LIKE's wildcards or its escape.
+    // A workflow ID prefix is a literal: %, _ and \ in it match themselves, not LIKE's wildcards or its escape, and it
+    // matches case-sensitively on both backends (SQLite's LIKE folds ASCII case).
     public static async Task AWorkflowIdPrefixMatchesPercentUnderscoreAndBackslashLiterally(SystemDatabase db)
     {
-        foreach (var id in new[] { "a%b-1", "axb-1", "a_c-1", "ayc-1", @"a\d-1", "ad-1" })
+        foreach (var id in new[] { "a%b-1", "A%b-1", "axb-1", "a_c-1", "ayc-1", @"a\d-1", "ad-1" })
             await db.InitWorkflowStatusAsync(Pending(id), maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
 
         Assert.Equal(["a%b-1"], await ListIdsWhereAsync(db, new ListWorkflowsInput() with { WorkflowIdPrefix = ["a%b"] }));
         Assert.Equal(["a_c-1"], await ListIdsWhereAsync(db, new ListWorkflowsInput() with { WorkflowIdPrefix = ["a_c"] }));
         Assert.Equal([@"a\d-1"], await ListIdsWhereAsync(db, new ListWorkflowsInput() with { WorkflowIdPrefix = [@"a\d"] }));
         Assert.Equal(["a%b-1", "a_c-1"], await ListIdsWhereAsync(db, new ListWorkflowsInput() with { WorkflowIdPrefix = ["a%", "a_"] }));
+        Assert.Equal(["A%b-1"], await ListIdsWhereAsync(db, new ListWorkflowsInput() with { WorkflowIdPrefix = ["A%b"] }));
     }
 
     // QueuesOnly with no state filter keeps only queued workflows in an active state, as dbos-transact-java does.
