@@ -2,11 +2,7 @@ using System.Reflection;
 using Dbos.Transact.Database;
 using Dbos.Transact.Execution;
 using Dbos.Transact.Json;
-using Dbos.Transact.Migrations;
-using Dbos.Transact.Sqlite.Database;
-using Dbos.Transact.Tests.Fixtures;
 using Dbos.Transact.Workflow;
-using Microsoft.Data.Sqlite;
 
 namespace Dbos.Transact.Tests.Execution;
 
@@ -71,28 +67,12 @@ file static class SchedulerTestHelper
     }
 }
 
-// ── SQLite-backed tests ──────────────────────────────────────────────────────
-
-public sealed class SqliteSchedulerServiceTests : IAsyncLifetime, IDisposable
+// The cases that each dialect's scheduler tests run (SqliteSchedulerServiceTests, PostgresSchedulerServiceTests).
+// Each case takes a migrated, empty system database; the caller disposes it.
+internal static class SchedulerServiceTests
 {
-    private readonly SqliteFixture _fixture = new(SqliteFixture.Mode.File);
-
-    public Task InitializeAsync() => _fixture.InitializeAsync();
-    public Task DisposeAsync() => _fixture.DisposeAsync();
-    public void Dispose() { _fixture.Dispose(); GC.SuppressFinalize(this); }
-
-    private async Task<SystemDatabase> CreateAsync()
+    public static async Task DbSchedule_FiresAndUpdatesLastFiredAt(SystemDatabase db)
     {
-        await using var conn = new SqliteConnection(_fixture.ConnectionString);
-        var mgr = new MigrationManager(conn, MigrationManager.SqlDialect.Sqlite);
-        await mgr.RunAsync();
-        return new SqliteSystemDatabase(_fixture.ConnectionString);
-    }
-
-    [Fact]
-    public async Task DbSchedule_FiresAndUpdatesLastFiredAt()
-    {
-        await using var db = await CreateAsync();
         var executor = new DbosExecutor(db, DbosJsonSerializer.Instance, executorId: "test");
 
         var host = new ScheduledWorkflowHost();
@@ -136,10 +116,8 @@ public sealed class SqliteSchedulerServiceTests : IAsyncLifetime, IDisposable
         Assert.True(updated, "Expected last_fired_at to be set within 4 seconds of the first fire");
     }
 
-    [Fact]
-    public async Task PausedScheduler_DoesNotFire()
+    public static async Task PausedScheduler_DoesNotFire(SystemDatabase db)
     {
-        await using var db = await CreateAsync();
         var executor = new DbosExecutor(db, DbosJsonSerializer.Instance, executorId: "test");
 
         var host = new ScheduledWorkflowHost();
@@ -171,10 +149,8 @@ public sealed class SqliteSchedulerServiceTests : IAsyncLifetime, IDisposable
         Assert.Empty(rows);
     }
 
-    [Fact]
-    public async Task DeactivatedSchedule_StopsFiring()
+    public static async Task DeactivatedSchedule_StopsFiring(SystemDatabase db)
     {
-        await using var db = await CreateAsync();
         var executor = new DbosExecutor(db, DbosJsonSerializer.Instance, executorId: "test");
 
         var host = new ScheduledWorkflowHost();
@@ -214,10 +190,8 @@ public sealed class SqliteSchedulerServiceTests : IAsyncLifetime, IDisposable
         Assert.Equal(firstSnapshot!.LastFiredAt, secondSnapshot!.LastFiredAt);
     }
 
-    [Fact]
-    public async Task AnnotatedSchedule_Fires()
+    public static async Task AnnotatedSchedule_Fires(SystemDatabase db)
     {
-        await using var db = await CreateAsync();
         var executor = new DbosExecutor(db, DbosJsonSerializer.Instance, executorId: "test");
 
         var host = new AnnotatedScheduledHost();
