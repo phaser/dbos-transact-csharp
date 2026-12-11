@@ -18,15 +18,15 @@ A C#/.NET port of [dbos-transact-java](https://github.com/dbos-inc/dbos-transact
 ### Install
 
 ```bash
-dotnet add package Dbos.Transact --version 0.2.1
-dotnet add package Dbos.Transact.Postgres --version 0.2.1
+dotnet add package Dbos.Transact --version 0.2.2
+dotnet add package Dbos.Transact.Postgres --version 0.2.2
 ```
 
 Or use SQLite for a zero-dependency local setup:
 
 ```bash
-dotnet add package Dbos.Transact --version 0.2.1
-dotnet add package Dbos.Transact.Sqlite --version 0.2.1
+dotnet add package Dbos.Transact --version 0.2.2
+dotnet add package Dbos.Transact.Sqlite --version 0.2.2
 ```
 
 ### Declare steps and a workflow
