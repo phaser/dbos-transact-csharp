@@ -243,6 +243,10 @@ public sealed class SqliteWorkflowDao : WorkflowDao
             new { WorkflowId = workflowId, OwnerXid = ownerXid }, cancellationToken: ct)) > 0;
     }
 
+    // The stored text of the active states, which a QueuesOnly list keeps when it has no state filter.
+    private static readonly string[] ActiveStatuses =
+        Enum.GetValues<WorkflowState>().Where(s => s.IsActive()).Select(s => s.ToDbString()).ToArray();
+
     public override async Task<IReadOnlyList<WorkflowStatus>> ListWorkflowsAsync(ListWorkflowsInput input, CancellationToken ct = default)
     {
         var sql = new System.Text.StringBuilder($"SELECT {WorkflowStatusColumns} FROM workflow_status WHERE 1=1");
@@ -283,6 +287,43 @@ public sealed class SqliteWorkflowDao : WorkflowDao
         {
             var executors = input.ExecutorIds.Select((e, i) => { parameters.Add($"ex{i}", e); return $"@ex{i}"; });
             sql.Append(" AND executor_id IN (" + string.Join(',', executors) + ")");
+        }
+        if (input.WorkflowIdPrefix?.Count > 0)
+        {
+            // A prefix is a literal: %, _ and the escape match themselves. The prefixes travel as one JSON array
+            // through json_each, as in SqliteSchedulesDao, so their number never reaches SQLite's expression depth limit.
+            sql.Append(" AND EXISTS (SELECT 1 FROM json_each(@WorkflowIdPrefixes) AS p WHERE workflow_uuid LIKE p.value ESCAPE '\\')");
+            parameters.Add("WorkflowIdPrefixes", System.Text.Json.JsonSerializer.Serialize(input.WorkflowIdPrefix.Select(
+                prefix => prefix.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%")));
+        }
+        if (input.AuthenticatedUser?.Count > 0)
+        {
+            var users = input.AuthenticatedUser.Select((u, i) => { parameters.Add($"au{i}", u); return $"@au{i}"; });
+            sql.Append(" AND authenticated_user IN (" + string.Join(',', users) + ")");
+        }
+        if (input.ClassName is not null)
+        {
+            sql.Append(" AND class_name = @ClassName");
+            parameters.Add("ClassName", input.ClassName);
+        }
+        if (input.InstanceName is not null)
+        {
+            sql.Append(" AND config_name = @InstanceName");
+            parameters.Add("InstanceName", input.InstanceName);
+        }
+        if (input.QueueName?.Count > 0)
+        {
+            var queues = input.QueueName.Select((q, i) => { parameters.Add($"qn{i}", q); return $"@qn{i}"; });
+            sql.Append(" AND queue_name IN (" + string.Join(',', queues) + ")");
+        }
+        if (input.QueuesOnly == true)
+        {
+            sql.Append(" AND queue_name IS NOT NULL");
+            if (!(input.Status?.Count > 0))
+            {
+                var active = ActiveStatuses.Select((a, i) => { parameters.Add($"as{i}", a); return $"@as{i}"; });
+                sql.Append(" AND status IN (" + string.Join(',', active) + ")");
+            }
         }
 
         sql.Append(input.SortDesc == false ? " ORDER BY created_at ASC" : " ORDER BY created_at DESC");

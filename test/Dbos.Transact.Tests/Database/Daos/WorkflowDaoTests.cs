@@ -95,6 +95,20 @@ internal static class WorkflowDaoTests
         Assert.Equal(["a%b-1", "a_c-1"], await ListIdsWhereAsync(db, new ListWorkflowsInput() with { WorkflowIdPrefix = ["a%", "a_"] }));
     }
 
+    // QueuesOnly with no state filter keeps only queued workflows in an active state, as dbos-transact-java does.
+    public static async Task QueuesOnlyKeepsTheActiveQueuedWorkflows(SystemDatabase db, Func<string, string, object?, Task> setColumn)
+    {
+        foreach (var (id, queue, state) in new[] { ("queued-active", "q1", "PENDING"), ("queued-done", "q1", "SUCCESS"), ("not-queued", (string?)null, "PENDING") })
+        {
+            await db.InitWorkflowStatusAsync(Pending(id), maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
+            await setColumn(id, "queue_name", queue);
+            await setColumn(id, "status", state);
+        }
+
+        Assert.Equal(["queued-active"], await ListIdsWhereAsync(db, new ListWorkflowsInput() with { QueuesOnly = true }));
+        Assert.Equal(["queued-done"], await ListIdsWhereAsync(db, new ListWorkflowsInput() with { QueuesOnly = true, Status = [WorkflowState.Success] }));
+    }
+
     // An empty list is no filter, as for WorkflowIds and WorkflowName.
     public static async Task EmptyFilterListsFilterNothing(SystemDatabase db)
     {

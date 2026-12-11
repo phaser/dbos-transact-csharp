@@ -251,6 +251,10 @@ public sealed class PostgresWorkflowDao : WorkflowDao
             new { WorkflowId = workflowId, OwnerXid = ownerXid }, cancellationToken: ct)) > 0;
     }
 
+    // The stored text of the active states, which a QueuesOnly list keeps when it has no state filter.
+    private static readonly string[] ActiveStatuses =
+        Enum.GetValues<WorkflowState>().Where(s => s.IsActive()).Select(s => s.ToDbString()).ToArray();
+
     public override async Task<IReadOnlyList<WorkflowStatus>> ListWorkflowsAsync(ListWorkflowsInput input, CancellationToken ct = default)
     {
         await using var connection = _connectionFactory();
@@ -298,6 +302,37 @@ public sealed class PostgresWorkflowDao : WorkflowDao
         {
             sql.Append(" AND executor_id = ANY(@ExecutorIds)");
             parameters.Add("ExecutorIds", input.ExecutorIds.ToArray());
+        }
+        if (input.WorkflowIdPrefix?.Count > 0)
+        {
+            // A prefix is a literal: %, _ and the escape (PostgreSQL's default, the backslash) match themselves.
+            sql.Append(" AND workflow_uuid LIKE ANY(@WorkflowIdPrefixes)");
+            parameters.Add("WorkflowIdPrefixes", input.WorkflowIdPrefix.Select(
+                prefix => prefix.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%").ToArray());
+        }
+        if (input.AuthenticatedUser?.Count > 0)
+        {
+            sql.Append(" AND authenticated_user = ANY(@AuthenticatedUser)");
+            parameters.Add("AuthenticatedUser", input.AuthenticatedUser.ToArray());
+        }
+        if (input.ClassName is not null)
+        {
+            sql.Append(" AND class_name = @ClassName");
+            parameters.Add("ClassName", input.ClassName);
+        }
+        if (input.InstanceName is not null)
+        {
+            sql.Append(" AND config_name = @InstanceName");
+            parameters.Add("InstanceName", input.InstanceName);
+        }
+        if (input.QueuesOnly == true)
+        {
+            sql.Append(" AND queue_name IS NOT NULL");
+            if (!(input.Status?.Count > 0))
+            {
+                sql.Append(" AND status = ANY(@ActiveStatuses)");
+                parameters.Add("ActiveStatuses", ActiveStatuses);
+            }
         }
 
         sql.Append(input.SortDesc == false ? " ORDER BY created_at ASC" : " ORDER BY created_at DESC");

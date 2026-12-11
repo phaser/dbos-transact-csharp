@@ -95,6 +95,13 @@ public sealed class PostgresWorkflowDaoTests : IClassFixture<PostgresFixture>
     }
 
     [Fact]
+    public async Task ListWorkflows_QueuesOnlyKeepsTheActiveQueuedWorkflows()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.QueuesOnlyKeepsTheActiveQueuedWorkflows(db, SetColumnAsync);
+    }
+
+    [Fact]
     public async Task ListWorkflows_EmptyFilterListsFilterNothing()
     {
         await using var db = await CreateAsync();
