@@ -41,4 +41,12 @@ public static class WorkflowStateExtensions
         "DELAYED" => WorkflowState.Delayed,
         _ => throw new ArgumentException($"Unknown workflow status: '{status}'", nameof(status)),
     };
+
+    /// <summary>
+    /// Parses the state filter of an admin or conductor list request: the .NET name (<c>Pending</c>), which earlier
+    /// clients of this library send, or the stored spelling (<c>PENDING</c>), which the other DBOS runtimes send.
+    /// Throws <see cref="ArgumentException"/> for any other text.
+    /// </summary>
+    internal static WorkflowState ParseRequestStatus(string status) =>
+        Enum.TryParse<WorkflowState>(status, out var state) ? state : ParseDbStatus(status);
 }

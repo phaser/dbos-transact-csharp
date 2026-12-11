@@ -23,7 +23,7 @@ public sealed record ListWorkflowsRequest(
 {
     public ListWorkflowsInput AsInput() => new(
         WorkflowUuids,
-        Status is not null ? [Enum.Parse<WorkflowState>(Status)] : null,
+        Status is not null ? [WorkflowStateExtensions.ParseRequestStatus(Status)] : null,
         StartTime is not null ? DateTimeOffset.Parse(StartTime, CultureInfo.InvariantCulture) : null,
         EndTime is not null ? DateTimeOffset.Parse(EndTime, CultureInfo.InvariantCulture) : null,
         WorkflowName is not null ? [WorkflowName] : null,
