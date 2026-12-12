@@ -194,11 +194,14 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   deduplication ID that another workflow holds on the queue, is refused with `DbosConflictingWorkflowException` or
   `DbosQueueDuplicatedException`. The parent records the refusal, so a replay throws it again, with its type, even if
   the other row changed or is gone since; a deduplication refusal's record also holds the refused queue name and
-  deduplication ID (as the operation's output), which its replay throws whatever the replaying call passes. A row that
-  kept the child's insert out but is gone when the start reads it (another transaction removed it in between: on
-  PostgreSQL, where each statement reads anew) is no answer: the insert is tried again, at most 3 times in all, then
-  the start throws `DbosWorkflowExecutionConflictException` and records nothing, so the parent's replay tries the slot
-  again. Any other found row, also one that failed or was dead-lettered, is
+  deduplication ID (as the operation's output), which its replay throws whatever the replaying call passes. The row
+  that kept the child's insert out is read in one statement for both keys, the child's ID first (as Java's insert,
+  whose conflict target is the ID). A row that is gone when the start reads it (another transaction removed it in
+  between: on PostgreSQL, where each statement reads anew) is no answer: the insert is tried again, at most 3 times in
+  one transaction. Past that the race is a transient database error: the database retries run the start again, each
+  in a new transaction (3 in all), and past them it throws `DbosWorkflowExecutionConflictException` and records
+  nothing. A parent that lets it out is not ended by it (no ERROR): it stays `PENDING` until the next recovery of its
+  executor, whose replay tries the slot again. Any other found row, also one that failed or was dead-lettered, is
   **attached**: the start records it and returns a handle, and its end (its error, or
   `DbosMaxRecoveryAttemptsExceededException`) comes when the handle is awaited. Java throws for a found dead-lettered
   row before recording; this port attaches it, so that the parent's replay is the same whatever happens to the row.
@@ -211,9 +214,13 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   timeout (or `Timeout.None`, for neither); else the child takes the parent's stored deadline, never its timeout. A
   child started directly with a timeout is stored with the deadline its start time plus the timeout (as Java's
   `insertWorkflowStatus`), at most the last millisecond a `DateTimeOffset` holds; a queued child's claim sets its
-  deadline. A top-level direct start still stores no deadline for its timeout. The stored deadline is checked when
-  the workflow is admitted to run (past it, the workflow is cancelled instead); it does not interrupt a body that
-  already runs.
+  deadline, at most the same last millisecond. A top-level direct start still stores no deadline for its timeout. The
+  stored deadline is checked when the workflow is admitted to run (past it, the workflow is cancelled instead); it
+  does not interrupt a body that already runs.
+- **Queued workflows: the claim's deadline (fixed, also for top-level queued workflows).** The claim stores a queued
+  workflow's deadline (claim time plus its timeout) at most at the last millisecond a `DateTimeOffset` holds. Before,
+  a timeout near `TimeSpan.MaxValue` stored a deadline the executor could not read back, so the claimed workflow never
+  ran and stayed `PENDING`; this was so for every queued workflow, not only children.
 - **The child's context.** A child's body sees no `DbosContext.Parent`, `Timeout` or `Deadline`, whether it was
   started directly, claimed from its queue or recovered; its row's `parent_workflow_id` names the parent.
 - **From a step: refused.** A start from inside a step throws `InvalidOperationException` (as Java): a step can run

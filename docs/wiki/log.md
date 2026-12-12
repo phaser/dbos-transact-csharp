@@ -302,3 +302,13 @@ Each entry follows this format:
 - **Notes**:
   - **A vanished conflict is not a refusal**: under READ COMMITTED the row that kept the insert out can be gone at the next read; the start inserts again (bounded) and never records a deduplication refusal it did not see.
   - **Disposal**: the session base owns the connection and transaction, and closes the connection in its own `finally`.
+
+### 2026-12-12 — Port Decision Capture (child workflows, part 1, review D108-18..21)
+
+- **Source/Trigger**: The reviewer's findings D108-18..21 on the pull request of issue #107, with the manager's ruling on D108-19.
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (one read of both keys, the transient race, the claim's capped deadline, the top-level timeout follow-up corrected). `index.md` unchanged: no page added.
+- **Notes**:
+  - **One snapshot for both keys**: under READ COMMITTED, two reads can see a row with the child's ID appear between them, holding the deduplication ID; one statement with the ID first cannot.
+  - **A race between two statements is transient**: database retries first, then the parent stays PENDING for its recovery; it never ends a parent in ERROR.
+  - **The claim's deadline is capped for every queued workflow**: a deadline past `DateTimeOffset.MaxValue` could not be read back, and the claimed workflow stayed PENDING.

@@ -15,7 +15,7 @@ namespace Dbos.Transact.Database;
 /// </summary>
 public abstract class SystemDatabase : IAsyncDisposable
 {
-    private const int MaxRetries = 3;
+    internal const int MaxRetries = 3;
     private const long BaseRetryDelayMs = 100;
 
     // Polling interval for AwaitWorkflowResultAsync — matches Java's getResultPollingIntervalMs.
@@ -420,6 +420,10 @@ public abstract class SystemDatabase : IAsyncDisposable
     /// </summary>
     protected virtual bool IsRetryable(Exception exception) => false;
 
+    // A dialect's transient faults, and a child start's race between two statements (WorkflowDao.StartChildWorkflowAsync).
+    private bool IsTransient(Exception exception) =>
+        exception is DbosWorkflowExecutionConflictException { IsTransient: true } || IsRetryable(exception);
+
     private async Task<T> DbRetryAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken ct)
     {
         for (int attempt = 1; ; attempt++)
@@ -428,7 +432,7 @@ public abstract class SystemDatabase : IAsyncDisposable
             {
                 return await operation(ct).ConfigureAwait(false);
             }
-            catch (Exception ex) when (attempt < MaxRetries && IsRetryable(ex))
+            catch (Exception ex) when (attempt < MaxRetries && IsTransient(ex))
             {
                 long delayMs = (long)(BaseRetryDelayMs * Math.Pow(2, attempt - 1));
                 await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);
@@ -445,7 +449,7 @@ public abstract class SystemDatabase : IAsyncDisposable
                 await operation(ct).ConfigureAwait(false);
                 return;
             }
-            catch (Exception ex) when (attempt < MaxRetries && IsRetryable(ex))
+            catch (Exception ex) when (attempt < MaxRetries && IsTransient(ex))
             {
                 long delayMs = (long)(BaseRetryDelayMs * Math.Pow(2, attempt - 1));
                 await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);

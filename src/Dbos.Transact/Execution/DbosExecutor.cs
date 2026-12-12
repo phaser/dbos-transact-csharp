@@ -465,15 +465,21 @@ public sealed class DbosExecutor : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                try
+                // A child start's race between two database statements that outlasted the database retries is transient:
+                // the workflow is not ended by it, and stays PENDING under this execution for its recovery, whose replay
+                // tries the start again (nothing was recorded at its function ID).
+                if (ex is not DbosWorkflowExecutionConflictException { IsTransient: true })
                 {
-                    var serializedError = rowSerializer.SerializeException(ex);
-                    await _db.RecordWorkflowErrorAsync(workflowId, serializedError, initResult.OwnerXid).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // best-effort: DB write failed (or this execution no longer owns the workflow), but we still
-                    // surface the original exception
+                    try
+                    {
+                        var serializedError = rowSerializer.SerializeException(ex);
+                        await _db.RecordWorkflowErrorAsync(workflowId, serializedError, initResult.OwnerXid).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // best-effort: DB write failed (or this execution no longer owns the workflow), but we still
+                        // surface the original exception
+                    }
                 }
 
                 tcs.SetException(ex);

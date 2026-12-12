@@ -46,8 +46,9 @@ public abstract class WorkflowDao
     /// other found row, whatever its status (also ERROR or dead-lettered) and whoever started it, is attached. A row that
     /// kept the insert out but is gone when it is read (another transaction removed it in between) is no answer: the
     /// insert is tried again, at most <see cref="ChildInsertAttempts" /> times in all, and then
-    /// <see cref="DbosWorkflowExecutionConflictException" /> (the child's ID) is thrown with nothing written, so a replay
-    /// tries the slot again.</item>
+    /// <see cref="DbosWorkflowExecutionConflictException" /> (the child's ID, transient: the database retries take it, and
+    /// a parent it ends stays PENDING for its recovery) is thrown with nothing written, so a replay tries the slot again.
+    /// The row is read in one statement for both constraints, the child's ID first.</item>
     /// <item>The parent's operation is recorded: the child's workflow name, the child's ID, and for a refusal the
     /// refusal, serialized with the parent's serializer (for a deduplication refusal also the refused queue name and
     /// deduplication ID, as its output). A replay then gives the same answer, whatever happened to the child's row
@@ -163,12 +164,12 @@ public abstract class WorkflowDao
         var childId = initStatus.WorkflowId;
         var toInsert = WithDirectDeadline(initStatus, now);
 
-        // The insert meets at most two constraints: the child's ID, and its deduplication ID on its queue. Each is read
-        // apart, as the insert does not say which one it met; a row that neither read finds was removed after the
-        // insert met it (PostgreSQL reads each statement's own snapshot), so the insert is tried again.
+        // The insert meets at most two constraints: the child's ID, and its deduplication ID on its queue. The insert does
+        // not say which one it met, so one statement (one snapshot) reads both, the ID's row first; a row it does not find
+        // was removed after the insert met it (PostgreSQL reads each statement's own snapshot), so the insert is tried
+        // again. Past the attempts, a race between two statements: transient, as a lost connection.
         ChildStartSession.ChildRow? child;
         var inserted = false;
-        var duplicated = false;
         for (var attempt = 1; ; attempt++)
         {
             if (seams?.BeforeInsert is { } beforeInsert)
@@ -176,18 +177,14 @@ public abstract class WorkflowDao
             inserted = await session.TryInsertChildAsync(toInsert, ownerXid, now, ct).ConfigureAwait(false);
             if (seams?.AfterInsert is { } afterInsert)
                 await afterInsert(attempt, ct).ConfigureAwait(false);
-            child = await session.ReadChildAsync(childId, ct).ConfigureAwait(false);
+            child = await session.ReadInsertConflictAsync(childId, initStatus.QueueName, initStatus.DeduplicationId, ct)
+                .ConfigureAwait(false);
             if (child is not null)
                 break;
-            if (initStatus.QueueName is { } queueName && initStatus.DeduplicationId is { } deduplicationId
-                && await session.ReadDeduplicationHolderAsync(queueName, deduplicationId, ct).ConfigureAwait(false) is not null)
-            {
-                duplicated = true;
-                break;
-            }
             if (attempt == ChildInsertAttempts)
-                throw new DbosWorkflowExecutionConflictException(childId);
+                throw new DbosWorkflowExecutionConflictException(childId) { IsTransient = true };
         }
+        var duplicated = !string.Equals(child.WorkflowId, childId, StringComparison.Ordinal);
 
         Exception? refusal = null;
         string? refusalOutput = null;

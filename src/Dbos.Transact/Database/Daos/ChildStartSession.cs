@@ -36,8 +36,9 @@ public abstract class ChildStartSession : IAsyncDisposable
     public sealed record OperationRow(
         string FunctionName, string? ChildWorkflowId, string? Output, string? Error, string? Serialization);
 
-    /// <summary>The child's row as a start reads it.</summary>
+    /// <summary>A workflow's row as a start reads it: the child's, or the one that holds its deduplication ID.</summary>
     public sealed record ChildRow(
+        string WorkflowId,
         string WorkflowName,
         string? ClassName,
         string? InstanceName,
@@ -67,11 +68,13 @@ public abstract class ChildStartSession : IAsyncDisposable
     protected internal abstract Task<ChildRow?> ReadChildAsync(string childWorkflowId, CancellationToken ct);
 
     /// <summary>
-    /// The ID of the workflow that holds <paramref name="deduplicationId" /> on <paramref name="queueName" /> (the
-    /// constraint a queued insert meets besides the ID's), or null.
+    /// The row that kept an insert out, read in ONE statement (one snapshot): the row with
+    /// <paramref name="childWorkflowId" /> when there is one, else the row that holds <paramref name="deduplicationId" />
+    /// on <paramref name="queueName" /> (when both are given), else null. The ID's row wins also when it holds the
+    /// deduplication ID itself, or appeared after the insert.
     /// </summary>
-    protected internal abstract Task<string?> ReadDeduplicationHolderAsync(
-        string queueName, string deduplicationId, CancellationToken ct);
+    protected internal abstract Task<ChildRow?> ReadInsertConflictAsync(
+        string childWorkflowId, string? queueName, string? deduplicationId, CancellationToken ct);
 
     /// <summary>Inserts the parent's operation; a row already at its function ID is an error.</summary>
     protected internal abstract Task InsertOperationAsync(StepResult operation, long nowEpochMs, CancellationToken ct);

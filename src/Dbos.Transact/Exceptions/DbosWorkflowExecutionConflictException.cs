@@ -14,4 +14,11 @@ public sealed class DbosWorkflowExecutionConflictException : DbosException
     {
         WorkflowId = workflowId;
     }
+
+    /// <summary>
+    /// A child start's race between two database statements (a row that kept its insert out was gone at every read):
+    /// retried as a transient database error, and never recorded as the error of the workflow it ends, which stays
+    /// PENDING for its recovery.
+    /// </summary>
+    internal bool IsTransient { get; init; }
 }

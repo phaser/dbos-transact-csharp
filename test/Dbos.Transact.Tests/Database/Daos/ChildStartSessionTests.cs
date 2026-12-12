@@ -86,8 +86,8 @@ file sealed class BareSession(DbConnection connection, DbTransaction transaction
     protected internal override Task<ChildRow?> ReadChildAsync(string childWorkflowId, CancellationToken ct) =>
         throw new NotSupportedException();
 
-    protected internal override Task<string?> ReadDeduplicationHolderAsync(
-        string queueName, string deduplicationId, CancellationToken ct) =>
+    protected internal override Task<ChildRow?> ReadInsertConflictAsync(
+        string childWorkflowId, string? queueName, string? deduplicationId, CancellationToken ct) =>
         throw new NotSupportedException();
 
     protected internal override Task InsertOperationAsync(StepResult operation, long nowEpochMs, CancellationToken ct) =>

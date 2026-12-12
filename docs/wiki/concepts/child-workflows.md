@@ -37,10 +37,14 @@ waits, cancel cascades and the repair of stuck children come in later parts.
      returns the recorded child or the recorded refusal, and nothing is inserted.
   3. Insert the child without touching a found row (PostgreSQL `ON CONFLICT DO NOTHING` without a target, which also
      covers the deduplication index; SQLite `INSERT OR IGNORE`). The insert does not say which constraint it met, so
-     the child's ID is read, then the deduplication holder: a found row of another name, class or instance = conflict
-     refusal; another found row = attachment; a holder = deduplication refusal; neither (PostgreSQL READ COMMITTED:
-     the row was removed after the insert met it) = insert again, at most `ChildInsertAttempts` (3) times, then
-     `DbosWorkflowExecutionConflictException` with nothing recorded, so the slot stays replayable.
+     ONE statement (`ReadInsertConflictAsync`, one snapshot) reads both keys, the child's ID first: a found row of
+     another name, class or instance = conflict refusal; another row with the ID = attachment; else a holder of the
+     deduplication ID = deduplication refusal; nothing (PostgreSQL READ COMMITTED: the row was removed after the
+     insert met it) = insert again, at most `ChildInsertAttempts` (3) times. Two reads would be wrong: a row with the
+     child's ID that appears between them, holding the deduplication ID itself, would be taken for another holder.
+     Past the attempts: `DbosWorkflowExecutionConflictException` with `IsTransient` (internal), nothing recorded. The
+     database retries (`SystemDatabase.IsTransient`) run the start again in new transactions; past them the executor
+     records no error for it, and the parent stays PENDING for its recovery, whose replay tries the slot again.
   4. Record the operation: the child's name and ID, and for a refusal the serialized refusal (a deduplication
      refusal also records the refused queue name and deduplication ID as the operation's output, as an object array:
      the JSON serializer does not read back a `string[]`).
@@ -57,7 +61,8 @@ waits, cancel cascades and the repair of stuck children come in later parts.
   `insertWorkflowStatus`), saturated at `DateTimeOffset.MaxValue` because a parent's stored deadline is read back into
   a `DateTimeOffset` for its children. The internal `DbosContext.DeadlineEpochMs` is filled from the admitted or
   claimed row on every path; the public `Parent`, `Timeout` and `Deadline` stay empty for a child's body on every
-  path.
+  path. The claim (shared by every queued workflow, in both dialects' `QueuesDao`) stops a deadline at the same
+  last millisecond: an uncapped one made the claimed run fail to read its own row, and the workflow stayed PENDING.
 
 ## Key Parameters
 
@@ -87,8 +92,8 @@ Start work from a workflow body that must happen exactly once per parent run and
   gives the end at the wait, so the parent's replay is stable.
 - **Recorded workflow errors lose DBOS exception types** through the JSON serializer (the wait's part, DC-4): a parent
   failed by a mismatch reports `InvalidOperationException("[type] message")` to its waiter.
-- A direct start with only a timeout stores no deadline (a claim sets it for a queued one): a child given an explicit
-  timeout and no queue has no deadline either, as any direct start today.
+- A top-level direct start with only a timeout stores no deadline (a claim sets it for a queued one); a direct child
+  stores one (above).
 
 ## Related Concepts
 

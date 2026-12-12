@@ -41,19 +41,27 @@ internal sealed class PostgresChildStartSession(DbConnection connection, DbTrans
 
     protected override Task<ChildRow?> ReadChildAsync(string childWorkflowId, CancellationToken ct) =>
         Connection.QuerySingleOrDefaultAsync<ChildRow?>(new CommandDefinition($"""
-            SELECT name AS WorkflowName, class_name AS ClassName, config_name AS InstanceName, status AS Status,
-                   owner_xid AS OwnerXid, workflow_deadline_epoch_ms AS DeadlineEpochMs, serialization AS Serialization
+            SELECT workflow_uuid AS WorkflowId, name AS WorkflowName, class_name AS ClassName, config_name AS InstanceName,
+                   status AS Status, owner_xid AS OwnerXid, workflow_deadline_epoch_ms AS DeadlineEpochMs,
+                   serialization AS Serialization
             FROM {schemaPrefix}workflow_status
             WHERE workflow_uuid = @WorkflowId
             """, new { WorkflowId = childWorkflowId }, Transaction, cancellationToken: ct));
 
-    protected override Task<string?> ReadDeduplicationHolderAsync(
-        string queueName, string deduplicationId, CancellationToken ct) =>
-        Connection.QuerySingleOrDefaultAsync<string?>(new CommandDefinition($"""
-            SELECT workflow_uuid
+    // Both keys in one statement: under READ COMMITTED each statement reads its own snapshot, so two reads could see a
+    // row appear or go between them.
+    protected override Task<ChildRow?> ReadInsertConflictAsync(
+        string childWorkflowId, string? queueName, string? deduplicationId, CancellationToken ct) =>
+        Connection.QuerySingleOrDefaultAsync<ChildRow?>(new CommandDefinition($"""
+            SELECT workflow_uuid AS WorkflowId, name AS WorkflowName, class_name AS ClassName, config_name AS InstanceName,
+                   status AS Status, owner_xid AS OwnerXid, workflow_deadline_epoch_ms AS DeadlineEpochMs,
+                   serialization AS Serialization
             FROM {schemaPrefix}workflow_status
-            WHERE queue_name = @QueueName AND deduplication_id = @DeduplicationId
-            """, new { QueueName = queueName, DeduplicationId = deduplicationId }, Transaction, cancellationToken: ct));
+            WHERE workflow_uuid = @WorkflowId OR (queue_name = @QueueName AND deduplication_id = @DeduplicationId)
+            ORDER BY CASE WHEN workflow_uuid = @WorkflowId THEN 0 ELSE 1 END
+            LIMIT 1
+            """, new { WorkflowId = childWorkflowId, QueueName = queueName, DeduplicationId = deduplicationId }, Transaction,
+            cancellationToken: ct));
 
     protected override Task InsertOperationAsync(StepResult operation, long nowEpochMs, CancellationToken ct) =>
         Connection.ExecuteAsync(new CommandDefinition($"""
