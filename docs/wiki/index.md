@@ -27,7 +27,8 @@ Master catalog of all wiki pages. Every page in the wiki must have an entry here
 | [[concepts/queue-dequeue-flow]] | queues, executor, serialization, port-decision, foundational | high | 2026-12-10 |
 | [[concepts/scheduler-leadership-and-cron]] | scheduler, executor, cron, leadership, port-decision, foundational | high | 2026-04-27 |
 | [[concepts/step-retry-policy]] | core, workflows, steps, retries, resilience, foundational | high | 2026-05-03 |
-| [[concepts/workflow-recovery]] | core, workflows, recovery, resilience, conductor, admin, queues, port-decision, foundational | high | 2026-12-10 |
+| [[concepts/workflow-recovery]] | core, workflows, recovery, resilience, conductor, admin, queues, port-decision, foundational | high | 2026-12-12 |
+| [[concepts/child-workflows]] | core, workflows, recovery, port-decision, dialect-postgres, dialect-sqlite, advanced | medium | 2026-12-12 |
 
 ## Entities
 
@@ -60,12 +61,12 @@ Master catalog of all wiki pages. Every page in the wiki must have an entry here
 ## Statistics
 
 - **Total pages**: 28
-- **Concepts**: 16
+- **Concepts**: 17
 - **Entities**: 10
 - **Summaries**: 2
 - **Syntheses**: 0
 - **Sources ingested**: 2
 - **High confidence**: 16
-- **Medium confidence**: 0
+- **Medium confidence**: 1
 - **Low confidence**: 0
-- **Last updated**: 2026-05-03
+- **Last updated**: 2026-12-12

@@ -3,7 +3,7 @@ title: "Workflow Recovery"
 type: concept
 tags: [core, workflows, recovery, resilience, conductor, admin, queues, port-decision, foundational]
 created: 2026-05-03
-updated: 2026-12-10
+updated: 2026-12-12
 sources: []
 confidence: high
 ---
@@ -140,8 +140,9 @@ workflow recovered while its stale execution still runs there starts again.
 - **Serialization across runtimes.** A row keeps its serialization: each checkpoint is read with the serialization
   recorded beside it (and converted to the step's declared result type), and new step results and the outcome are
   written with the row's serializer, not the executor's.
-- **Unfenced side channels.** Only step results and the output and error are fenced. Streams, events, sends and child
-  workflow starts are not, so a stale execution can still write those until its next step or its end.
+- **Unfenced side channels.** Only step results, child workflow starts (see [[concepts/child-workflows]]) and the
+  output and error are fenced. Streams, events and sends are not, so a stale execution can still write those until its
+  next step or its end.
 - **`MaxRecoveryAttempts` overflow bug** (default fixed in DBOS-25, the compare in review round 3): `int.MaxValue`
   made `maxRetries + 1` overflow to `int.MinValue`, dead-lettering every workflow on its first recovery attempt. The
   default is `Constants.DefaultMaxRecoveryAttempts = 100`, and the three compares (`StartClaimedWorkflowAsync`, both

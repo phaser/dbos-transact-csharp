@@ -160,9 +160,69 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   - A listener's own starts are not undone when the launch fails. A failed launch neither cancels a listener's own
     start nor revokes its token, so that run may still finish `SUCCESS` or `ERROR` before the retry. Only a row still
     `PENDING` when recovery runs is re-enqueued, and that recovery fences the old run's later writes.
-- **Known limit.** Only step results and the workflow's output or error are fenced: an execution that has lost its
-  workflow to a newer one cannot record them. Streams, events, messages it sends and child workflows it starts are not
+- **Known limit.** Only step results, child workflow starts and the workflow's output or error are fenced: an
+  execution that has lost its workflow to a newer one cannot record them. Streams, events and messages it sends are not
   fenced yet, so a stale execution can still write those until its next step or its end.
+
+### Child workflows (on `main`, not released)
+
+> **Do not release `main` as it is.** A workflow that a 0.2.x executor started and that is still running when the new
+> version recovers it can replay wrongly: in 0.2.x a start in a body took no function ID, so after the upgrade every
+> later step of that body is one function ID further. A replay then either meets a recorded step where it now starts a
+> child (refused with `DbosUnexpectedStepException`: the workflow fails) or, when the old run stopped before its next
+> step, finds nothing there and **starts a second child** beside the one 0.2.x started, before any mismatch is seen.
+> The release waits for a compatibility gate for such rows. Until then, the rule for an upgrade is: let every workflow
+> whose body starts workflows finish (or cancel it) before the new version runs. A version bump alone does not keep
+> the new executors away from these rows: rows written without an application version are claimed by every version.
+
+`StartWorkflowAsync` called from a workflow body (not from a step) starts a **child** of that workflow:
+
+- **The start.** It takes the parent's next function ID N, at the call (before its first await): starts made one after
+  the other take their IDs in call order, also when they run in separate flows of the body at the same time. The
+  child's ID is `StartWorkflowOptions.WorkflowId`, or else `"<parentId>-<N>"`.
+- **One transaction.** The child's row (with `parent_workflow_id`) and the parent's record of the start (an
+  `operation_outputs` row at N with the child's workflow name and `child_workflow_id`) are written together, only
+  while the parent is `PENDING` under its execution's owner token, which the transaction locks first (PostgreSQL: a
+  row lock; SQLite: an immediate transaction). A parent cancelled or recovered since gets
+  `DbosWorkflowOwnershipLostException`, and nothing is written. A failure before the commit leaves neither row.
+- **Replay.** A replay of the parent returns a handle on the recorded child and starts nothing. The recorded operation
+  must be a child start of the same workflow name, else `DbosUnexpectedStepException`; a step replayed where a child
+  start was recorded is refused the same way, and the exception names both kinds.
+- **Found rows.** A child ID that a row of another registration holds (another name, class or instance), or a
+  deduplication ID that another workflow holds on the queue, is refused with `DbosConflictingWorkflowException` or
+  `DbosQueueDuplicatedException`. The parent records the refusal, so a replay throws it again, with its type, even if
+  the other row changed or is gone since. Any other found row, also one that failed or was dead-lettered, is
+  **attached**: the start records it and returns a handle, and its end (its error, or
+  `DbosMaxRecoveryAttemptsExceededException`) comes when the handle is awaited. Java throws for a found dead-lettered
+  row before recording; this port attaches it, so that the parent's replay is the same whatever happens to the row.
+  A top-level start of a dead-lettered ID still throws, as before. An attached row keeps its own parent (or none):
+  `ListWorkflowsAsync` with `ParentWorkflowId` lists only the children a parent created; its recorded operations name
+  every child it started or attached.
+- **A lost acknowledgement.** The owner token of the child is made before the first write and kept across the
+  start's retries, so a retry after a commit whose reply was lost finds its own start and runs the child once.
+- **Timeout and deadline** (as Java's `resolveTimeoutAndDeadline`): a deadline given for the call wins; else a given
+  timeout (or `Timeout.None`, for neither); else the child takes the parent's deadline, never its timeout.
+- **From a step: refused.** A start from inside a step throws `InvalidOperationException` (as Java): a step can run
+  more than once (its retries, a crash before its checkpoint), and each run would start one more workflow. Nothing is
+  started or recorded and no function ID is taken; the step fails as with any exception of its body. **Upgrade note:**
+  a step that starts a workflow must move the start into the workflow body. Only the flow that runs a step is in it: a
+  start in another flow of the same body, while a step runs, is a child start.
+- **Not a child.** A start outside any workflow, or through another DBOS instance than the one that runs the body, is
+  unchanged: an unrelated workflow.
+- **`ListWorkflowsAsync` order (changed).** Rows with the same `created_at` are now ordered by workflow ID, in the
+  list's direction, so pages never repeat or skip a row. Rows with different `created_at` keep their order.
+
+Not yet (later parts of the same work): awaiting a child in a body is not recorded (`GetResultAsync` polls, as before),
+a `[Workflow]` method called through its proxy still throws `NotSupportedException`, cancelling a parent does not
+cancel its children, and a child whose start failed after its commit with the database gone stays `PENDING` until
+the next recovery of its executor. A refusal recorded by a serializer other than the two built-in ones replays as that
+serializer rebuilds it.
+
+Provider API (for a dialect outside this repository): `WorkflowDao.StartChildWorkflowAsync` (new) holds the rules,
+over a `ChildStartSession` (new) that a dialect opens in `WorkflowDao.BeginChildStartAsync` (new, virtual: without it a
+child start throws `NotSupportedException`); new records `ChildStartParent` and `ChildStartResult`, and
+`SystemDatabase.StartChildWorkflowAsync`. `StepsDao.CheckStepExecutionTxnAsync` must refuse a recorded child start
+(`StepsDao.ThrowIfNotTheStep`, new).
 
 ### Provider API changed (v0.2.1)
 

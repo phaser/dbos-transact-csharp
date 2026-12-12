@@ -282,3 +282,14 @@ Each entry follows this format:
 - **Notes**:
   - **NULL-safe, compare-first increment**: `recovery_attempts` is nullable in both schemas. `LEAST(NULL + 1, cap)` gave the cap on Postgres (a dead-letter on the first claim), `MIN(NULL + 1, cap)` kept NULL on SQLite, and `+ 1` on a stored `BIGINT` maximum threw 22003 on Postgres, rolling back the whole poll. All four counter writes (both claims, both init DAOs) now use `RecoveryAttemptCount.IncrementedSql`: NULL counts as 0, and a count at or past the cap becomes the cap with nothing added.
   - **A later start reports the limit as unknown**: a start that finds the row dead-lettered already (plain or stale flagged) throws with `IsMaxRetriesKnown` false, as the wait does; only the write that dead-letters reports its limit.
+
+### 2026-12-12 — Port Decision Capture (child workflows, part 1)
+
+- **Source/Trigger**: Issue #107, child workflows part 1 (a start in a workflow body is recorded in its parent), and its design review (DC-1, DC-2/N6, DC-3, DC-6, DC-9, DC-13).
+- **Pages created**: `concepts/child-workflows.md`.
+- **Pages updated**: `concepts/workflow-recovery.md` (child starts are fenced now), `index.md` (new row, counts, date).
+- **Notes**:
+  - **Rules once, statements per dialect**: `WorkflowDao.StartChildWorkflowAsync` holds the fence → slot → insert → record order; each dialect gives a `ChildStartSession`.
+  - **Divergence from Java, on purpose**: a found dead-lettered child is attached, not refused; the end comes at the wait.
+  - **0.2.x rows**: a start took no function ID before, so recovered 0.2.x parents are shifted by one; `main` must not be released before a compatibility gate. Tests replay rows captured from a 0.2.4 executor.
+  - **Flow-local step marker**: `DbosContext` is shared by the flows of a body, so the step marker became an `AsyncLocal`; function IDs are taken with `Interlocked`.

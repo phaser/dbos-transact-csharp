@@ -254,9 +254,10 @@ public sealed class DbosExecutor : IAsyncDisposable
     }
 
     // A child's timeout and deadline, as Java's DBOSContext.resolveTimeoutAndDeadline: a deadline given for the call wins;
-    // else an explicit timeout (its deadline is set from it when the child starts, or at its claim when queued); else
-    // Timeout.None gives neither; else (no timeout, or Timeout.Inherit) the parent's deadline, never its timeout: the
-    // timeout is the parent's own budget, already spent down to that deadline.
+    // else an explicit timeout, stored as a top-level start stores it (a queue's claim sets the deadline from it; a
+    // direct start does not, today, for any workflow); else Timeout.None gives neither; else (no timeout, or
+    // Timeout.Inherit) the parent's deadline, never its timeout: the timeout is the parent's own budget, already spent
+    // down to that deadline.
     private static (TimeSpan? Timeout, DateTimeOffset? Deadline) ResolveChildTimeout(
         StartWorkflowOptions opts, long? parentDeadlineEpochMs) =>
         opts switch

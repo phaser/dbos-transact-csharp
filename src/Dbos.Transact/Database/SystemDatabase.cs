@@ -22,7 +22,14 @@ public abstract class SystemDatabase : IAsyncDisposable
     private static readonly TimeSpan AwaitPollInterval = TimeSpan.FromMilliseconds(1000);
 
     /// <summary>
-    /// Test seam: runs inside a child start's transaction, just before its commit. A throw rolls the start back.
+    /// Test seam: runs once per child start, before its first transaction (its function ID is taken, nothing is read or
+    /// written yet).
+    /// </summary>
+    internal Func<CancellationToken, Task>? ChildStartBeforeTransaction { get; set; }
+
+    /// <summary>
+    /// Test seam: runs inside a child start's transaction, after both writes and before the commit. A throw rolls the
+    /// start back.
     /// </summary>
     internal Func<CancellationToken, Task>? ChildStartBeforeCommit { get; set; }
 
@@ -79,15 +86,26 @@ public abstract class SystemDatabase : IAsyncDisposable
         WorkflowStatusInternal initStatus,
         ChildStartParent parent,
         string ownerXid,
-        CancellationToken ct = default) =>
-        DbRetryAsync(async c =>
+        CancellationToken ct = default)
+    {
+        return ChildStartBeforeTransaction is { } beforeTransaction ? HeldAsync(beforeTransaction) : StartAsync();
+
+        async Task<ChildStartResult> HeldAsync(Func<CancellationToken, Task> hold)
         {
-            var result = await WorkflowDao.StartChildWorkflowAsync(initStatus, parent, ownerXid, ChildStartBeforeCommit, c)
-                .ConfigureAwait(false);
-            if (ChildStartAfterCommit is { } afterCommit)
-                await afterCommit(c).ConfigureAwait(false);
-            return result;
-        }, ct);
+            await hold(ct).ConfigureAwait(false);
+            return await StartAsync().ConfigureAwait(false);
+        }
+
+        Task<ChildStartResult> StartAsync() =>
+            DbRetryAsync(async c =>
+            {
+                var result = await WorkflowDao.StartChildWorkflowAsync(initStatus, parent, ownerXid, ChildStartBeforeCommit, c)
+                    .ConfigureAwait(false);
+                if (ChildStartAfterCommit is { } afterCommit)
+                    await afterCommit(c).ConfigureAwait(false);
+                return result;
+            }, ct);
+    }
 
     /// <summary>
     /// Decides whether the execution that claimed <paramref name="workflowId" /> with <paramref name="ownerXid" /> may
