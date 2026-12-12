@@ -147,8 +147,8 @@ public sealed class DbosExecutor : IAsyncDisposable
     /// <see cref="StartWorkflowOptions.WorkflowId" /> or else <c>"&lt;parentId&gt;-&lt;N&gt;"</c>, and the child's row and
     /// the parent's record of the start are written in one transaction, only while the parent's execution owns the
     /// parent. A replay of the parent returns the recorded child, or throws the recorded refusal, and starts nothing
-    /// (see <see cref="SystemDatabase.StartChildWorkflowAsync" />). A start from inside a step, or from a body that
-    /// another executor runs, is not a child start: it starts an unrelated workflow, as before.
+    /// (see <see cref="SystemDatabase.StartChildWorkflowAsync" />). A start through another executor than the one that
+    /// runs the body is not a child start: it starts an unrelated workflow, as before.
     /// </para>
     /// <para>
     /// A start from inside a step is refused with <see cref="InvalidOperationException" />, as Java refuses it: a step
