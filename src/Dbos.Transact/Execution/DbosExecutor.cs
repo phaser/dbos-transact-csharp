@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using Dbos.Transact.Context;
 using Dbos.Transact.Database;
@@ -680,6 +681,11 @@ public sealed class DbosExecutor : IAsyncDisposable
 
                 return output;
             }
+            catch (TargetInvocationException tie) when (tie.InnerException is DbosWorkflowExecutionConflictException { IsTransient: true })
+            {
+                // A synchronous step body's: the same as below, once unwrapped.
+                ExceptionDispatchInfo.Throw(tie.InnerException!);
+            }
             catch (TargetInvocationException tie) when (tie.InnerException is not null)
             {
                 lastException = tie.InnerException;
@@ -688,6 +694,13 @@ public sealed class DbosExecutor : IAsyncDisposable
             {
                 // Not a failure of the step: this execution lost the workflow. It stops here, with no retry and no
                 // error recorded, and the execution that owns the workflow records the step.
+                throw;
+            }
+            catch (DbosWorkflowExecutionConflictException conflict) when (conflict.IsTransient)
+            {
+                // Not a failure of the step either: a child start's race between two database statements (here from
+                // a child's live handle that the step awaits). No retry and no checkpoint, which would replay it as an
+                // error after the recovery: the workflow stays PENDING for its recovery, which runs the step again.
                 throw;
             }
             catch (Exception ex)

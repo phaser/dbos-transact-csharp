@@ -148,6 +148,14 @@ file interface IChildTestSteps
     // A step whose body signals ParentContext.StepEntered and waits for ParentContext.StepRelease.
     [Step]
     Task<int> HeldStepAsync(int value);
+
+    // Steps that await ParentContext.Live, with retries: an async body, and one that blocks, so that its exception
+    // leaves the method itself and reaches the step through reflection.
+    [Step(RetriesAllowed = true, MaxAttempts = 3, IntervalSeconds = 0)]
+    Task<string> AwaitLiveHandleAsync(int value);
+
+    [Step(RetriesAllowed = true, MaxAttempts = 3, IntervalSeconds = 0)]
+    Task<string> AwaitLiveHandleBlockingAsync(int value);
 }
 
 file sealed class ParentContext
@@ -156,6 +164,7 @@ file sealed class ParentContext
     public IChildTestSteps Steps { get; set; } = null!;
     public TaskCompletionSource StepEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource StepRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Task<string>? Live { get; set; }
 }
 
 file sealed class ChildTestSteps(ParentContext context) : IChildTestSteps
@@ -183,6 +192,22 @@ file sealed class ChildTestSteps(ParentContext context) : IChildTestSteps
         context.StepEntered.TrySetResult();
         await context.StepRelease.Task;
         return value;
+    }
+
+    private int _awaits;
+
+    public int Awaits => Volatile.Read(ref _awaits);
+
+    public async Task<string> AwaitLiveHandleAsync(int value)
+    {
+        Interlocked.Increment(ref _awaits);
+        return await context.Live!;
+    }
+
+    public Task<string> AwaitLiveHandleBlockingAsync(int value)
+    {
+        Interlocked.Increment(ref _awaits);
+        return Task.FromResult(context.Live!.GetAwaiter().GetResult());
     }
 }
 
@@ -1085,6 +1110,75 @@ file static class ChildWorkflowScenarios
         Assert.Equal(parentId, (await restarted.Dbos.GetWorkflowStatusAsync(takenId))!.ParentWorkflowId);
     }
 
+    // D108-22 (PostgreSQL): a workflow starts a child and awaits the child's LIVE handle inside a step. The child is a
+    // parent itself, whose own child start meets the race past the database retries: the child stays PENDING and its
+    // live handle faults with the transient DbosWorkflowExecutionConflictException. The step neither retries nor
+    // records it (an async step body, and a blocking one whose exception comes through reflection), so the outer
+    // workflow stays PENDING too, with no checkpoint at the step; after a simulated restart both recover and end.
+    public static async Task AStepThatAwaitsAChildsLiveHandleLetsTheRaceOut(ChildWorkflowDialect dialect, string stepBody)
+    {
+        var executorId = NewExecutorId();
+        var counters = new ChildCounters();
+        var takenId = NewId("taken");
+        var attempts = new ConcurrentQueue<int>();
+        var armed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); // the inner start only
+        await InsertRowAsync(dialect, takenId);
+        // n = 1: the outer workflow; n = 2: its child, a parent itself.
+        async Task<string> Body(ParentContext c, int n)
+        {
+            if (n == 2)
+            {
+                armed.TrySetResult();
+                var grandchild = await StartChild(c.Dbos, n, new StartWorkflowOptions(takenId));
+                return $"{grandchild.WorkflowId}={await grandchild.GetResultAsync()}";
+            }
+            var child = await c.Dbos.StartWorkflowAsync<string>(ChildNames.Parent, ChildNames.ParentClass, null, [2]);
+            c.Live = child.GetResultAsync();
+            return stepBody == "async"
+                ? await c.Steps.AwaitLiveHandleAsync(n)
+                : await c.Steps.AwaitLiveHandleBlockingAsync(n);
+        }
+
+        string outerId;
+        await using (var racing = await LaunchAsync(dialect, executorId, counters, Body, configure: db =>
+        {
+            db.ChildStartBeforeInsert = async (_, _) =>
+            {
+                if (armed.Task.IsCompleted && !attempts.IsEmpty)
+                    await InsertRowAsync(dialect, takenId);
+            };
+            db.ChildStartAfterInsert = async (attempt, _) =>
+            {
+                if (!armed.Task.IsCompleted)
+                    return;
+                attempts.Enqueue(attempt);
+                await DeleteRowAsync(dialect, takenId);
+            };
+        }))
+        {
+            var outer = await StartParent(racing.Dbos);
+            outerId = outer.WorkflowId;
+            var conflict = await Assert.ThrowsAsync<DbosWorkflowExecutionConflictException>(
+                () => outer.GetResultAsync().WaitAsync(Wait));
+            Assert.Equal(takenId, conflict.WorkflowId);
+            Assert.Equal(1, racing.Steps.Awaits);
+            Assert.Equal(WorkflowState.Pending, (await racing.Dbos.GetWorkflowStatusAsync(outerId))!.Status);
+            Assert.Equal(WorkflowState.Pending, (await racing.Dbos.GetWorkflowStatusAsync($"{outerId}-0"))!.Status);
+            var start = Assert.Single(await racing.Dbos.ListWorkflowStepsAsync(outerId)); // no checkpoint at the step
+            Assert.Equal((0, $"{outerId}-0"), (start.FunctionId, start.ChildWorkflowId));
+        }
+        Assert.Equal(WorkflowDao.ChildInsertAttempts * SystemDatabase.MaxRetries, attempts.Count);
+
+        await using var restarted = await LaunchAsync(dialect, executorId, counters, Body);
+
+        Assert.Equal($"{takenId}=20", await restarted.Dbos.GetResultAsync<string>(outerId).WaitAsync(Wait));
+        Assert.Equal($"{takenId}=20", await restarted.Dbos.GetResultAsync<string>($"{outerId}-0").WaitAsync(Wait));
+        var steps = await restarted.Dbos.ListWorkflowStepsAsync(outerId);
+        Assert.Equal(2, steps.Count);
+        Assert.Null(steps[1].Error);
+        Assert.Equal(1, restarted.Steps.Awaits);
+    }
+
     // D108-19: a race that outlasts one transaction's attempts is taken by the database retries: the next transaction
     // inserts the child, and the parent sees nothing of the race.
     public static async Task ARaceThatOutlastsOneTransactionIsTakenByTheDatabaseRetries(ChildWorkflowDialect dialect)
@@ -1186,7 +1280,9 @@ file static class ChildWorkflowScenarios
 
     // D108-12: the database's entry refuses a child start that does not come from the execution that owns the parent
     // (no owner token) or whose child row names another parent, before any statement, also when the parent's row is
-    // PENDING with no token: nothing is written.
+    // PENDING with no token; and its fence refuses a token that the PENDING parent row does not hold (no token, or a
+    // new execution's after a recovery), a row that holds the token but is no longer PENDING, and a gone row (its own
+    // exception): nothing is written.
     public static async Task TheDatabaseRefusesAChildStartWithoutTheParentsTokenOrForAnotherParent(ChildWorkflowDialect dialect)
     {
         var parentId = NewId("parent");
@@ -1211,6 +1307,21 @@ file static class ChildWorkflowScenarios
         var another = await Assert.ThrowsAsync<ArgumentException>(() => database.StartChildWorkflowAsync(
             Child("another-parent"), new ChildStartParent(parentId, 0, "parent-token", serializer), "child-token"));
         Assert.Equal("initStatus", another.ParamName);
+        // The fence: a PENDING parent row that does not hold the call's token (none, or another execution's).
+        await Assert.ThrowsAsync<DbosWorkflowOwnershipLostException>(() => database.StartChildWorkflowAsync(
+            Child(parentId), new ChildStartParent(parentId, 0, "parent-token", serializer), "child-token"));
+        await dialect.Execute("UPDATE {T}workflow_status SET owner_xid = 'new-token' WHERE workflow_uuid = @Id", [("Id", parentId)]);
+        await Assert.ThrowsAsync<DbosWorkflowOwnershipLostException>(() => database.StartChildWorkflowAsync(
+            Child(parentId), new ChildStartParent(parentId, 0, "parent-token", serializer), "child-token"));
+        // And a row that holds the call's token but is no longer PENDING.
+        await dialect.Execute("UPDATE {T}workflow_status SET owner_xid = 'parent-token', status = 'CANCELLED' WHERE workflow_uuid = @Id", [("Id", parentId)]);
+        await Assert.ThrowsAsync<DbosWorkflowOwnershipLostException>(() => database.StartChildWorkflowAsync(
+            Child(parentId), new ChildStartParent(parentId, 0, "parent-token", serializer), "child-token"));
+        // And a parent whose row is gone.
+        var goneId = NewId("gone-parent");
+        var gone = await Assert.ThrowsAsync<DbosNonExistentWorkflowException>(() => database.StartChildWorkflowAsync(
+            Child(goneId), new ChildStartParent(goneId, 0, "parent-token", serializer), "child-token"));
+        Assert.Equal(goneId, gone.WorkflowId);
 
         Assert.Equal(0L, await CountAsync(dialect, "SELECT COUNT(*) FROM {T}workflow_status WHERE workflow_uuid = @Id", ("Id", childId)));
         Assert.Equal(0L, await CountAsync(dialect, "SELECT COUNT(*) FROM {T}operation_outputs WHERE workflow_uuid = @Id", ("Id", parentId)));
@@ -1613,6 +1724,7 @@ public sealed class PostgresDbosExecutorChildWorkflowTests : IClassFixture<Postg
     [Theory, InlineData("id"), InlineData("deduplication")] public Task AConflictingRowThatVanishesBeforeItIsReadIsTriedAgain(string by) => ChildWorkflowScenarios.AConflictingRowThatVanishesBeforeItIsReadIsTriedAgain(_dialect, by);
     [Fact] public Task ARowThatVanishesAtEveryInsertLeavesTheParentToItsRecovery() => ChildWorkflowScenarios.ARowThatVanishesAtEveryInsertLeavesTheParentToItsRecovery(_dialect);
     [Fact] public Task ARaceThatOutlastsOneTransactionIsTakenByTheDatabaseRetries() => ChildWorkflowScenarios.ARaceThatOutlastsOneTransactionIsTakenByTheDatabaseRetries(_dialect);
+    [Theory, InlineData("async"), InlineData("blocking")] public Task AStepThatAwaitsAChildsLiveHandleLetsTheRaceOut(string stepBody) => ChildWorkflowScenarios.AStepThatAwaitsAChildsLiveHandleLetsTheRaceOut(_dialect, stepBody);
     [Fact] public Task ARowWithTheChildsIdThatAppearsAfterTheInsertIsAttachedNotRefused() => ChildWorkflowScenarios.ARowWithTheChildsIdThatAppearsAfterTheInsertIsAttachedNotRefused(_dialect);
     [Fact] public Task AFailedOrDeadLetteredChildIsAttachedAndItsEndComesAtTheWait() => ChildWorkflowScenarios.AFailedOrDeadLetteredChildIsAttachedAndItsEndComesAtTheWait(_dialect);
     [Fact] public Task AChildOfAnotherParentIsAttachedNotAdopted() => ChildWorkflowScenarios.AChildOfAnotherParentIsAttachedNotAdopted(_dialect);

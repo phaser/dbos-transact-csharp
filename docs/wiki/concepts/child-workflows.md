@@ -44,7 +44,12 @@ waits, cancel cascades and the repair of stuck children come in later parts.
      child's ID that appears between them, holding the deduplication ID itself, would be taken for another holder.
      Past the attempts: `DbosWorkflowExecutionConflictException` with `IsTransient` (internal), nothing recorded. The
      database retries (`SystemDatabase.IsTransient`) run the start again in new transactions; past them the executor
-     records no error for it, and the parent stays PENDING for its recovery, whose replay tries the slot again.
+     records no error for it, and the parent stays PENDING for its recovery, whose replay tries the slot again. A step
+     that awaits a handle that throws it (a child's live handle, when the child itself met the race) lets it out with
+     no retry and no checkpoint, also from a synchronous step body (unwrapped from `TargetInvocationException`): a
+     checkpoint would replay it as a plain error after the recovery, without the flag, and end the workflow. The
+     in-process handle stays faulted; a wait by ID follows the recovery (the caller sets its limit); each admitted
+     recovery counts an attempt, so `MaxRecoveryAttempts` ends a race that keeps coming back.
   4. Record the operation: the child's name and ID, and for a refusal the serialized refusal (a deduplication
      refusal also records the refused queue name and deduplication ID as the operation's output, as an object array:
      the JSON serializer does not read back a `string[]`).

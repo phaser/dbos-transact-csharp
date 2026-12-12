@@ -312,3 +312,11 @@ Each entry follows this format:
   - **One snapshot for both keys**: under READ COMMITTED, two reads can see a row with the child's ID appear between them, holding the deduplication ID; one statement with the ID first cannot.
   - **A race between two statements is transient**: database retries first, then the parent stays PENDING for its recovery; it never ends a parent in ERROR.
   - **The claim's deadline is capped for every queued workflow**: a deadline past `DateTimeOffset.MaxValue` could not be read back, and the claimed workflow stayed PENDING.
+
+### 2026-12-12 — Port Decision Capture (child workflows, part 1, review D108-22..23)
+
+- **Source/Trigger**: The reviewer's findings D108-22 and D108-23 on the pull request of issue #107.
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (a step lets the transient race out; what a waiter does). `index.md` unchanged: no page added.
+- **Notes**:
+  - **A step must not checkpoint the transient race**: its recorded error replays without the flag, so the recovered workflow would end in ERROR.

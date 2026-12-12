@@ -200,8 +200,14 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   between: on PostgreSQL, where each statement reads anew) is no answer: the insert is tried again, at most 3 times in
   one transaction. Past that the race is a transient database error: the database retries run the start again, each
   in a new transaction (3 in all), and past them it throws `DbosWorkflowExecutionConflictException` and records
-  nothing. A parent that lets it out is not ended by it (no ERROR): it stays `PENDING` until the next recovery of its
-  executor, whose replay tries the slot again. Any other found row, also one that failed or was dead-lettered, is
+  nothing. Let it out of the workflow, also from a step: a parent that lets it out is not ended by it (no ERROR), and
+  a step that awaits a child's handle that throws it does not retry or record it. The parent stays `PENDING` until
+  the next recovery of its executor (its next launch, or a recovery request); nothing runs it before that, and the
+  recovery's replay tries the slot again. The parent's in-process handle stays faulted with the exception; a new
+  wait by its ID (`GetResultAsync(workflowId)`, `RetrieveWorkflow`) follows it through the recovery, and needs the
+  caller's own limit (a cancellation token), as it waits for as long as no recovery happens. Each recovery that admits
+  the parent counts an attempt, and past `MaxRecoveryAttempts` it is dead-lettered, so a race that keeps coming back
+  cannot replay it for ever. Any other found row, also one that failed or was dead-lettered, is
   **attached**: the start records it and returns a handle, and its end (its error, or
   `DbosMaxRecoveryAttemptsExceededException`) comes when the handle is awaited. Java throws for a found dead-lettered
   row before recording; this port attaches it, so that the parent's replay is the same whatever happens to the row.
