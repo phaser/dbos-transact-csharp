@@ -411,8 +411,10 @@ file static class ChildWorkflowScenarios
         var parentDeadline = DateTimeOffset.FromUnixTimeMilliseconds(now + 3_600_000);
         var ownDeadline = DateTimeOffset.FromUnixTimeMilliseconds(now + 7_200_000);
         var ownTimeout = TimeSpan.FromMinutes(10);
+        var unserved = NewId("unserved-queue"); // no DBOS instance serves it: its child is never claimed
         await using var process = await LaunchAsync(dialect, NewExecutorId(), counters, async (c, n) =>
         {
+            await StartChild(c.Dbos, n, new StartWorkflowOptions { QueueName = unserved, Timeout = WorkflowTimeout.Of(ownTimeout) });
             var handles = new[]
             {
                 await StartChild(c.Dbos, n),
@@ -438,14 +440,15 @@ file static class ChildWorkflowScenarios
             var status = await StatusOf(functionId);
             return (status.Timeout, status.Deadline);
         }
-        Assert.Equal((null, parentDeadline), await TimeoutOf(0));
+        Assert.Equal((ownTimeout, null), await TimeoutOf(0)); // queued and not claimed: no deadline yet
         Assert.Equal((null, parentDeadline), await TimeoutOf(1));
-        var direct = await StatusOf(2);
+        Assert.Equal((null, parentDeadline), await TimeoutOf(2));
+        var direct = await StatusOf(3);
         Assert.Equal((ownTimeout, direct.CreatedAt + ownTimeout), (direct.Timeout, direct.Deadline));
-        Assert.Equal((null, null), await TimeoutOf(3));
-        Assert.Equal((null, ownDeadline), await TimeoutOf(4));
-        Assert.Equal((null, parentDeadline), await TimeoutOf(5)); // also after its queue's claim
-        var queued = await StatusOf(6);
+        Assert.Equal((null, null), await TimeoutOf(4));
+        Assert.Equal((null, ownDeadline), await TimeoutOf(5));
+        Assert.Equal((null, parentDeadline), await TimeoutOf(6)); // also after its queue's claim
+        var queued = await StatusOf(7);
         Assert.Equal(ownTimeout, queued.Timeout);
         Assert.InRange(queued.Deadline!.Value, queued.CreatedAt!.Value + ownTimeout, ended + ownTimeout);
     }
@@ -1091,6 +1094,34 @@ file static class ChildWorkflowScenarios
         Assert.Equal(0L, await CountAsync(dialect, "SELECT COUNT(*) FROM {T}operation_outputs WHERE workflow_uuid = @Id", ("Id", parentId)));
     }
 
+    // D108-17 at the database's entry: a deadline given with a timeout is the stored one (the timeout runs from the insert
+    // only without a deadline, as Java's insertWorkflowStatus); a timeout alone runs from the insert.
+    public static async Task TheDatabaseKeepsAGivenDeadlineOverATimeout(ChildWorkflowDialect dialect)
+    {
+        var parentId = NewId("parent");
+        await dialect.Execute(
+            "INSERT INTO {T}workflow_status (workflow_uuid, status, name, class_name, owner_xid, created_at, updated_at) VALUES (@Id, 'PENDING', @Name, @Class, 'parent-token', 1, 1)",
+            [("Id", parentId), ("Name", ChildNames.Parent), ("Class", ChildNames.ParentClass)]);
+        var serializer = DbosJsonSerializer.Instance;
+        var timeout = TimeSpan.FromMinutes(10);
+        var deadline = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 3_600_000);
+        WorkflowStatusInternal Child(string childId, DateTimeOffset? given) => new(
+            childId, ChildNames.Child, ChildNames.ChildClass, InstanceName: null, QueueName: null, DeduplicationId: null,
+            Priority: null, QueuePartitionKey: null, Delay: null, AuthenticatedUser: null, AssumedRole: null,
+            AuthenticatedRoles: null, Inputs: null, ExecutorId: "test", AppVersion: null, AppId: null, Timeout: timeout,
+            Deadline: given, ParentWorkflowId: parentId, Serialization: serializer.Name);
+        await using var database = dialect.NewDatabase(serializer);
+
+        var withDeadline = await database.StartChildWorkflowAsync(
+            Child(NewId("child"), deadline), new ChildStartParent(parentId, 0, "parent-token", serializer), "child-token");
+        var timeoutOnly = await database.StartChildWorkflowAsync(
+            Child(NewId("child"), null), new ChildStartParent(parentId, 1, "parent-token", serializer), "child-token");
+
+        Assert.Equal(deadline.ToUnixTimeMilliseconds(), withDeadline.DeadlineEpochMs);
+        var createdAt = Convert.ToInt64(await dialect.Scalar("SELECT created_at FROM {T}workflow_status WHERE workflow_uuid = @Id", [("Id", timeoutOnly.ChildWorkflowId)]), CultureInfo.InvariantCulture);
+        Assert.Equal(createdAt + (long)timeout.TotalMilliseconds, timeoutOnly.DeadlineEpochMs);
+    }
+
     // N6: a found child that failed or was dead-lettered is attached: the start records the link and returns a handle,
     // and the end comes at the wait. A top-level start of the dead-lettered ID still throws, as before.
     public static async Task AFailedOrDeadLetteredChildIsAttachedAndItsEndComesAtTheWait(ChildWorkflowDialect dialect)
@@ -1453,6 +1484,7 @@ public sealed class PostgresDbosExecutorChildWorkflowTests : IClassFixture<Postg
     [Fact] public Task AConflictingChildIdIsARecordedRefusal() => ChildWorkflowScenarios.AConflictingChildIdIsARecordedRefusal(_dialect);
     [Theory, InlineData("dead-lettered"), InlineData("deleted")] public Task ADeduplicationRefusalIsReplayedWithItsRecordedFieldsAfterItsHolderIsGone(string gone) => ChildWorkflowScenarios.ADeduplicationRefusalIsReplayedWithItsRecordedFieldsAfterItsHolderIsGone(_dialect, gone);
     [Fact] public Task TheDatabaseRefusesAChildStartWithoutTheParentsTokenOrForAnotherParent() => ChildWorkflowScenarios.TheDatabaseRefusesAChildStartWithoutTheParentsTokenOrForAnotherParent(_dialect);
+    [Fact] public Task TheDatabaseKeepsAGivenDeadlineOverATimeout() => ChildWorkflowScenarios.TheDatabaseKeepsAGivenDeadlineOverATimeout(_dialect);
     [Fact] public Task AChildsDeadlineStopsAtTheLastOneADateTimeOffsetHolds() => ChildWorkflowScenarios.AChildsDeadlineStopsAtTheLastOneADateTimeOffsetHolds(_dialect);
     [Fact] public Task AChildBodySeesOneContextWhetherStartedDirectlyQueuedOrRecovered() => ChildWorkflowScenarios.AChildBodySeesOneContextWhetherStartedDirectlyQueuedOrRecovered(_dialect);
     [Theory, InlineData("id"), InlineData("deduplication")] public Task AConflictingRowThatVanishesBeforeItIsReadIsTriedAgain(string by) => ChildWorkflowScenarios.AConflictingRowThatVanishesBeforeItIsReadIsTriedAgain(_dialect, by);
@@ -1558,6 +1590,7 @@ public sealed class SqliteDbosExecutorChildWorkflowTests : IAsyncLifetime, IDisp
     [Fact] public Task AConflictingChildIdIsARecordedRefusal() => ChildWorkflowScenarios.AConflictingChildIdIsARecordedRefusal(_dialect);
     [Theory, InlineData("dead-lettered"), InlineData("deleted")] public Task ADeduplicationRefusalIsReplayedWithItsRecordedFieldsAfterItsHolderIsGone(string gone) => ChildWorkflowScenarios.ADeduplicationRefusalIsReplayedWithItsRecordedFieldsAfterItsHolderIsGone(_dialect, gone);
     [Fact] public Task TheDatabaseRefusesAChildStartWithoutTheParentsTokenOrForAnotherParent() => ChildWorkflowScenarios.TheDatabaseRefusesAChildStartWithoutTheParentsTokenOrForAnotherParent(_dialect);
+    [Fact] public Task TheDatabaseKeepsAGivenDeadlineOverATimeout() => ChildWorkflowScenarios.TheDatabaseKeepsAGivenDeadlineOverATimeout(_dialect);
     [Fact] public Task AChildsDeadlineStopsAtTheLastOneADateTimeOffsetHolds() => ChildWorkflowScenarios.AChildsDeadlineStopsAtTheLastOneADateTimeOffsetHolds(_dialect);
     [Fact] public Task AChildBodySeesOneContextWhetherStartedDirectlyQueuedOrRecovered() => ChildWorkflowScenarios.AChildBodySeesOneContextWhetherStartedDirectlyQueuedOrRecovered(_dialect);
     [Fact] public Task AFailedOrDeadLetteredChildIsAttachedAndItsEndComesAtTheWait() => ChildWorkflowScenarios.AFailedOrDeadLetteredChildIsAttachedAndItsEndComesAtTheWait(_dialect);
