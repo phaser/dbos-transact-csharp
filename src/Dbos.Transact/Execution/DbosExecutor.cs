@@ -140,6 +140,22 @@ public sealed class DbosExecutor : IAsyncDisposable
     /// Durably starts a workflow: writes the DB record, then executes the workflow body
     /// on a background task. Returns a handle that resolves to the workflow result.
     /// Port of Java's <c>executeWorkflow</c>.
+    /// <para>
+    /// Called from a workflow body that this executor runs (not from inside a step), it starts a <b>child</b> of that
+    /// workflow: the start takes the parent's next function ID N before anything else (so starts made one after the
+    /// other take their IDs in call order, also when they run concurrently), the child's ID is
+    /// <see cref="StartWorkflowOptions.WorkflowId" /> or else <c>"&lt;parentId&gt;-&lt;N&gt;"</c>, and the child's row and
+    /// the parent's record of the start are written in one transaction, only while the parent's execution owns the
+    /// parent. A replay of the parent returns the recorded child, or throws the recorded refusal, and starts nothing
+    /// (see <see cref="SystemDatabase.StartChildWorkflowAsync" />). A start from inside a step, or from a body that
+    /// another executor runs, is not a child start: it starts an unrelated workflow, as before.
+    /// </para>
+    /// <para>
+    /// A start from inside a step is refused with <see cref="InvalidOperationException" />, as Java refuses it: a step
+    /// body can run more than once (its retries, a crash before its checkpoint), and each run would start one more
+    /// workflow. Nothing is started, nothing recorded, and no function ID of the workflow is taken; the step fails as
+    /// with any exception of its body. Move the start into the workflow body.
+    /// </para>
     /// </summary>
     /// <param name="isDequeuedRequest">
     /// Counts the start as a dequeue: it may take an existing PENDING workflow that holds no owner token (a resumed or
@@ -157,8 +173,99 @@ public sealed class DbosExecutor : IAsyncDisposable
         StartWorkflowOptions? options = null,
         WorkflowInfo? parent = null,
         bool isDequeuedRequest = false,
-        CancellationToken ct = default) =>
-        StartWorkflowCoreAsync<T>(workflow, args, options, parent, isDequeuedRequest, isRecoveryRequest: false, ct);
+        CancellationToken ct = default)
+    {
+        if (DbosContextHolder.Get() is { IsInWorkflow: true, IsInStep: true } stepContext)
+            return Task.FromException<WorkflowHandle<T>>(new InvalidOperationException(
+                $"Cannot start workflow '{workflow.WorkflowName}' from inside step {stepContext.StepId} of workflow " +
+                $"{stepContext.WorkflowId}: a step can run more than once, and each run would start another workflow. " +
+                "Move the start into the workflow body."));
+
+        // A child start reserves its function ID here, synchronously: before this call's first await.
+        if (parent is null && !isDequeuedRequest
+            && DbosContextHolder.Get() is { IsInWorkflow: true, IsInStep: false } context
+            && ReferenceEquals(context.Executor, this))
+        {
+            var functionId = context.GetAndIncrementFunctionId();
+            return StartChildWorkflowAsync<T>(workflow, args, options, context, functionId, ct);
+        }
+
+        return StartWorkflowCoreAsync<T>(workflow, args, options, parent, isDequeuedRequest, isRecoveryRequest: false, ct);
+    }
+
+    // A start in a body: see StartWorkflowAsync. The owner token is made here, before the first write, and every retry
+    // of the start reuses it, so a retry after a lost acknowledgement knows the committed child as its own and runs it
+    // (once); a replay in a later execution has another token and only attaches.
+    private async Task<WorkflowHandle<T>> StartChildWorkflowAsync<T>(
+        RegisteredWorkflow workflow,
+        object?[]? args,
+        StartWorkflowOptions? options,
+        DbosContext context,
+        int functionId,
+        CancellationToken ct)
+    {
+        var parentId = context.WorkflowId!;
+        var opts = options ?? new StartWorkflowOptions();
+        var childId = opts.WorkflowId ?? $"{parentId}-{functionId}";
+        var (timeout, deadline) = ResolveChildTimeout(opts, context.DeadlineEpochMs);
+        var ownerXid = Guid.NewGuid().ToString();
+
+        var initStatus = new WorkflowStatusInternal(
+            WorkflowId: childId,
+            WorkflowName: workflow.WorkflowName,
+            ClassName: workflow.ClassName,
+            InstanceName: workflow.InstanceName,
+            QueueName: opts.QueueName,
+            DeduplicationId: opts.DeduplicationId,
+            Priority: opts.Priority,
+            QueuePartitionKey: opts.QueuePartitionKey,
+            Delay: opts.Delay,
+            AuthenticatedUser: null,
+            AssumedRole: null,
+            AuthenticatedRoles: null,
+            Inputs: _serializer.Serialize(args),
+            ExecutorId: _executorId,
+            AppVersion: opts.AppVersion ?? _appVersion,
+            AppId: _appId,
+            Timeout: timeout,
+            Deadline: deadline,
+            ParentWorkflowId: parentId,
+            Serialization: _serializer.Name);
+        var parent = new ChildStartParent(parentId, functionId, context.OwnerXid, context.RowSerializer ?? _serializer);
+
+        var result = await _db.StartChildWorkflowAsync(initStatus, parent, ownerXid, ct).ConfigureAwait(false);
+
+        if (result.Refusal is not null)
+            throw result.Refusal;
+        if (result.RecordedRefusal is not null)
+            throw ChildStartRefusals.Replay(
+                result.RecordedRefusal, result.RecordedRefusalSerialization, _serializer, result.ChildWorkflowId, opts);
+
+        if (!result.ShouldExecuteOnThisExecutor)
+            return new WorkflowHandleDbPoll<T>(_db, _serializer, result.ChildWorkflowId);
+
+        var admitted = new WorkflowInitResult(WorkflowState.Pending, result.DeadlineEpochMs, true, result.Serialization)
+        {
+            OwnerXid = result.OwnerXid,
+        };
+        return await RunAdmittedWorkflowAsync<T>(
+            workflow, args, result.ChildWorkflowId, new WorkflowInfo(parentId, functionId), timeout, deadline, admitted)
+            .ConfigureAwait(false);
+    }
+
+    // A child's timeout and deadline, as Java's DBOSContext.resolveTimeoutAndDeadline: a deadline given for the call wins;
+    // else an explicit timeout (its deadline is set from it when the child starts, or at its claim when queued); else
+    // Timeout.None gives neither; else (no timeout, or Timeout.Inherit) the parent's deadline, never its timeout: the
+    // timeout is the parent's own budget, already spent down to that deadline.
+    private static (TimeSpan? Timeout, DateTimeOffset? Deadline) ResolveChildTimeout(
+        StartWorkflowOptions opts, long? parentDeadlineEpochMs) =>
+        opts switch
+        {
+            { Deadline: { } deadline } => (null, deadline),
+            { Timeout: WorkflowTimeout.Explicit explicitTimeout } => (explicitTimeout.Value, null),
+            { Timeout: WorkflowTimeout.None } => (null, null),
+            _ => (null, parentDeadlineEpochMs is { } ms ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : null),
+        };
 
     // The public signature above stays as it was; the recovery flag reaches the database only through here.
     private async Task<WorkflowHandle<T>> StartWorkflowCoreAsync<T>(
@@ -340,6 +447,8 @@ public sealed class DbosExecutor : IAsyncDisposable
                 {
                     OwnerXid = initResult.OwnerXid,
                     RowSerializer = rowSerializer,
+                    DeadlineEpochMs = initResult.DeadlineEpochMs,
+                    Executor = this,
                 });
 
                 T output = await InvokeWorkflowAsync<T>(workflow, args).ConfigureAwait(false);

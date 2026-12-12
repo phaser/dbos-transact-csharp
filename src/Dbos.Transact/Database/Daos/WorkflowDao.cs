@@ -1,4 +1,5 @@
 using System.Data;
+using Dbos.Transact.Exceptions;
 using Dbos.Transact.Workflow;
 using Dbos.Transact.Workflow.Internal;
 
@@ -23,6 +24,163 @@ public abstract class WorkflowDao
         bool isRecoveryRequest,
         bool isDequeuedRequest,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Starts a child workflow of <paramref name="parent" />, in one transaction (Java's <c>initWorkflowStatus</c> with a
+    /// parent). In order:
+    /// <list type="number">
+    /// <item>The fence: the parent's row is locked, and with a <see cref="ChildStartParent.OwnerXid" /> it must be
+    /// PENDING under that token, else <see cref="DbosWorkflowOwnershipLostException" /> and nothing is written. (A gone
+    /// row: <see cref="DbosNonExistentWorkflowException" />.)</item>
+    /// <item>The parent's operation at the start's function ID, when there is one (a replay, or a retry of this call):
+    /// it must be a child start (a row with a child workflow ID) of the same workflow name, else
+    /// <see cref="DbosUnexpectedStepException" /> and nothing is written. A recorded refusal is returned as it was
+    /// recorded; else the recorded child, which this call runs only when its row is PENDING under this call's
+    /// token.</item>
+    /// <item>Else the child's row is inserted, unless a row is there (found). A found row is never changed: one of
+    /// another name, class or instance, or a deduplication ID that another workflow holds on the queue, is a refusal; any
+    /// other found row, whatever its status (also ERROR or dead-lettered) and whoever started it, is attached.</item>
+    /// <item>The parent's operation is recorded: the child's workflow name, the child's ID, and for a refusal the
+    /// refusal, serialized with the parent's serializer. A replay then gives the same answer, whatever happened to the
+    /// child's row since.</item>
+    /// </list>
+    /// A child this call inserted names <paramref name="parent" /> as its parent; an attached row keeps the parent it
+    /// had (or none), so the list by parent shows only the children a parent created. <paramref name="beforeCommit" />
+    /// runs after both writes, before the commit (a test seam). A database fault before the commit leaves nothing; a
+    /// retry with the same <paramref name="ownerXid" /> after a lost acknowledgement finds its own start.
+    /// </summary>
+    public async Task<ChildStartResult> StartChildWorkflowAsync(
+        WorkflowStatusInternal initStatus,
+        ChildStartParent parent,
+        string ownerXid,
+        Func<CancellationToken, Task>? beforeCommit,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(initStatus);
+        ArgumentNullException.ThrowIfNull(parent);
+        ArgumentException.ThrowIfNullOrEmpty(ownerXid);
+
+        await using var session = await BeginChildStartAsync(ct).ConfigureAwait(false);
+
+        var parentRow = await session.LockParentAsync(parent.WorkflowId, ct).ConfigureAwait(false)
+            ?? throw new DbosNonExistentWorkflowException(parent.WorkflowId);
+        if (parent.OwnerXid is not null
+            && (parentRow.OwnerXid != parent.OwnerXid || parentRow.Status != WorkflowState.Pending.ToDbString()))
+            throw new DbosWorkflowOwnershipLostException(parent.WorkflowId);
+
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var recorded = await session.ReadOperationAsync(parent.WorkflowId, parent.FunctionId, ct).ConfigureAwait(false);
+        var result = recorded is null
+            ? await StartNewChildAsync(session, initStatus, parent, ownerXid, now, ct).ConfigureAwait(false)
+            : await ReplayChildStartAsync(session, recorded, initStatus, parent, ownerXid, ct).ConfigureAwait(false);
+
+        if (beforeCommit is not null)
+            await beforeCommit(ct).ConfigureAwait(false);
+        await session.CommitAsync(ct).ConfigureAwait(false);
+        return result;
+    }
+
+    /// <summary>
+    /// Opens a connection and the transaction of one child start, with the parent's row not yet locked. Virtual, so that
+    /// a data access class written for an earlier version still builds: without it, a child start throws
+    /// <see cref="NotSupportedException" />.
+    /// </summary>
+    protected virtual Task<ChildStartSession> BeginChildStartAsync(CancellationToken ct) =>
+        throw new NotSupportedException($"{GetType().Name} does not support child workflow starts.");
+
+    // The kinds named in a mismatch at a function ID whose recorded name is the same as the attempted one.
+    internal const string ChildStartKind = "a child workflow start";
+    internal const string StepKind = "a step";
+
+    private static async Task<ChildStartResult> ReplayChildStartAsync(
+        ChildStartSession session,
+        ChildStartSession.OperationRow recorded,
+        WorkflowStatusInternal initStatus,
+        ChildStartParent parent,
+        string ownerXid,
+        CancellationToken ct)
+    {
+        if (recorded.ChildWorkflowId is null)
+            throw new DbosUnexpectedStepException(parent.WorkflowId, parent.FunctionId,
+                $"{initStatus.WorkflowName} ({ChildStartKind})", $"{recorded.FunctionName} ({StepKind})");
+        if (!string.Equals(recorded.FunctionName, initStatus.WorkflowName, StringComparison.Ordinal))
+            throw new DbosUnexpectedStepException(parent.WorkflowId, parent.FunctionId, initStatus.WorkflowName, recorded.FunctionName);
+
+        if (recorded.Error is not null)
+            return new ChildStartResult(recorded.ChildWorkflowId, null, null, null, false)
+            {
+                RecordedRefusal = recorded.Error,
+                RecordedRefusalSerialization = recorded.Serialization,
+            };
+
+        // The recorded child, whatever its row says now; this call runs it only when the row is its own (a retry after a
+        // lost acknowledgement): a replay in a new execution has a new token.
+        var child = await session.ReadChildAsync(recorded.ChildWorkflowId, ct).ConfigureAwait(false);
+        return ResultFor(recorded.ChildWorkflowId, child, ownerXid);
+    }
+
+    private static async Task<ChildStartResult> StartNewChildAsync(
+        ChildStartSession session,
+        WorkflowStatusInternal initStatus,
+        ChildStartParent parent,
+        string ownerXid,
+        long now,
+        CancellationToken ct)
+    {
+        var childId = initStatus.WorkflowId;
+        var inserted = await session.TryInsertChildAsync(initStatus, ownerXid, now, ct).ConfigureAwait(false);
+        var child = await session.ReadChildAsync(childId, ct).ConfigureAwait(false);
+
+        Exception? refusal = null;
+        if (child is null)
+        {
+            // Nothing was inserted and no row has the ID: the queue's deduplication ID is another workflow's.
+            refusal = new DbosQueueDuplicatedException(
+                childId, initStatus.QueueName ?? string.Empty, initStatus.DeduplicationId ?? string.Empty);
+        }
+        else if (!inserted)
+        {
+            refusal = RegistrationConflict(initStatus, child);
+        }
+
+        var operation = new StepResult(parent.WorkflowId, parent.FunctionId, initStatus.WorkflowName,
+            Error: refusal is null ? null : parent.Serializer.SerializeException(refusal),
+            ChildWorkflowId: childId,
+            Serialization: parent.Serializer.Name);
+        await session.InsertOperationAsync(operation, now, ct).ConfigureAwait(false);
+
+        return refusal is not null
+            ? new ChildStartResult(childId, null, null, null, false) { Refusal = refusal }
+            : ResultFor(childId, child, ownerXid);
+    }
+
+    // A found row of another registration: as a top-level start refuses it (same messages).
+    private static DbosConflictingWorkflowException? RegistrationConflict(
+        WorkflowStatusInternal initStatus, ChildStartSession.ChildRow found)
+    {
+        if (found.WorkflowName != initStatus.WorkflowName)
+            return new DbosConflictingWorkflowException(initStatus.WorkflowId,
+                $"Workflow already exists with function name '{found.WorkflowName}' but '{initStatus.WorkflowName}' was requested.");
+        if (found.ClassName != initStatus.ClassName)
+            return new DbosConflictingWorkflowException(initStatus.WorkflowId,
+                $"Workflow already exists with class name '{found.ClassName}' but '{initStatus.ClassName}' was requested.");
+        if ((found.InstanceName ?? string.Empty) != (initStatus.InstanceName ?? string.Empty))
+            return new DbosConflictingWorkflowException(initStatus.WorkflowId,
+                $"Workflow already exists with config name '{found.InstanceName}' but '{initStatus.InstanceName}' was requested.");
+        return null;
+    }
+
+    private static ChildStartResult ResultFor(string childId, ChildStartSession.ChildRow? child, string ownerXid)
+    {
+        if (child is null)
+            return new ChildStartResult(childId, null, null, null, false);
+        var status = WorkflowStateExtensions.ParseDbStatus(child.Status);
+        var runs = status == WorkflowState.Pending && child.OwnerXid == ownerXid;
+        return new ChildStartResult(childId, status, child.DeadlineEpochMs, child.Serialization, runs)
+        {
+            OwnerXid = runs ? ownerXid : null,
+        };
+    }
 
     /// <summary>
     /// Records the workflow's output. With an <paramref name="ownerXid" />, only while the row is PENDING and still holds

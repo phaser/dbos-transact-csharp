@@ -38,14 +38,13 @@ public sealed class SqliteStepsDao : StepsDao
 
         var row = await connection.QuerySingleOrDefaultAsync<StepOutputRow>(
             new CommandDefinition(
-                "SELECT output AS Output, error AS Error, function_name AS FunctionName, serialization AS Serialization FROM operation_outputs WHERE workflow_uuid = @WorkflowId AND function_id = @FunctionId",
+                "SELECT output AS Output, error AS Error, function_name AS FunctionName, serialization AS Serialization, child_workflow_id AS ChildWorkflowId FROM operation_outputs WHERE workflow_uuid = @WorkflowId AND function_id = @FunctionId",
                 new { WorkflowId = workflowId, FunctionId = functionId }, cancellationToken: ct));
 
         if (row is null)
             return null; // not recorded yet
 
-        if (!string.Equals(functionName, row.FunctionName, StringComparison.Ordinal))
-            throw new DbosUnexpectedStepException(workflowId, functionId, functionName, row.FunctionName ?? string.Empty);
+        ThrowIfNotTheStep(workflowId, functionId, functionName, row.FunctionName, row.ChildWorkflowId);
 
         return new StepResult(workflowId, functionId, row.FunctionName ?? functionName,
             Output: row.Output, Error: row.Error, Serialization: row.Serialization);

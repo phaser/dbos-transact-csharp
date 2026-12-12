@@ -70,6 +70,26 @@ public abstract class SystemDatabase : IAsyncDisposable
             ct);
 
     /// <summary>
+    /// Starts a child workflow of <paramref name="parent" /> and records the start in it, in one transaction (see
+    /// <see cref="WorkflowDao.StartChildWorkflowAsync" />). A retryable fault, also one after the commit (a lost
+    /// acknowledgement), runs the whole start again with the same <paramref name="ownerXid" />: the retry finds its own
+    /// committed start and returns it as one this call runs.
+    /// </summary>
+    public Task<ChildStartResult> StartChildWorkflowAsync(
+        WorkflowStatusInternal initStatus,
+        ChildStartParent parent,
+        string ownerXid,
+        CancellationToken ct = default) =>
+        DbRetryAsync(async c =>
+        {
+            var result = await WorkflowDao.StartChildWorkflowAsync(initStatus, parent, ownerXid, ChildStartBeforeCommit, c)
+                .ConfigureAwait(false);
+            if (ChildStartAfterCommit is { } afterCommit)
+                await afterCommit(c).ConfigureAwait(false);
+            return result;
+        }, ct);
+
+    /// <summary>
     /// Decides whether the execution that claimed <paramref name="workflowId" /> with <paramref name="ownerXid" /> may
     /// start it, as Java's claimed <c>executeWorkflow</c>. The claim wrote the status, executor, deadline, attempt and
     /// owner, so this writes nothing unless the attempts are spent: then it dead-letters the workflow under the same

@@ -45,7 +45,8 @@ public sealed class PostgresStepsDao : StepsDao
             SELECT output         AS Output,
                    error          AS Error,
                    function_name  AS FunctionName,
-                   serialization  AS Serialization
+                   serialization  AS Serialization,
+                   child_workflow_id AS ChildWorkflowId
             FROM {_schemaPrefix}operation_outputs
             WHERE workflow_uuid = @WorkflowId AND function_id = @FunctionId
             """;
@@ -56,8 +57,7 @@ public sealed class PostgresStepsDao : StepsDao
         if (row is null)
             return null; // not recorded yet
 
-        if (!string.Equals(functionName, row.FunctionName, StringComparison.Ordinal))
-            throw new DbosUnexpectedStepException(workflowId, functionId, functionName, row.FunctionName ?? string.Empty);
+        ThrowIfNotTheStep(workflowId, functionId, functionName, row.FunctionName, row.ChildWorkflowId);
 
         return new StepResult(workflowId, functionId, row.FunctionName ?? functionName,
             Output: row.Output, Error: row.Error, Serialization: row.Serialization);

@@ -88,6 +88,26 @@ public sealed class DbosJsonSerializer : IDbosSerializer
         return wire.ToException();
     }
 
+    /// <summary>
+    /// The type name (without its assembly) and message of an exception that <see cref="SerializeException" /> wrote,
+    /// read without rebuilding it; null for text in another format.
+    /// </summary>
+    internal static (string TypeName, string? Message)? ReadExceptionHeader(string text)
+    {
+        try
+        {
+            var wire = JsonSerializer.Deserialize<ExceptionWire>(text, Options);
+            if (wire?.Type is not { Length: > 0 } type)
+                return null;
+            var comma = type.IndexOf(',', StringComparison.Ordinal);
+            return (comma < 0 ? type : type[..comma], wire.Message);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     private sealed record TypeEnvelope(string T, JsonElement V);
 
     private sealed record ExceptionWire(
