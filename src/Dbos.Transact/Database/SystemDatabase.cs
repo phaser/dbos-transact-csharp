@@ -39,6 +39,18 @@ public abstract class SystemDatabase : IAsyncDisposable
     /// </summary>
     internal Func<CancellationToken, Task>? ChildStartAfterCommit { get; set; }
 
+    /// <summary>
+    /// Test seam: runs inside a child start's transaction before each attempt to insert the child (with the attempt's
+    /// number, from 1).
+    /// </summary>
+    internal Func<int, CancellationToken, Task>? ChildStartBeforeInsert { get; set; }
+
+    /// <summary>
+    /// Test seam: runs inside a child start's transaction after each attempt to insert the child, before the reads that
+    /// tell what kept it out (with the attempt's number, from 1).
+    /// </summary>
+    internal Func<int, CancellationToken, Task>? ChildStartAfterInsert { get; set; }
+
     protected abstract WorkflowDao WorkflowDao { get; }
     protected abstract StepsDao StepsDao { get; }
     protected abstract QueuesDao QueuesDao { get; }
@@ -99,7 +111,10 @@ public abstract class SystemDatabase : IAsyncDisposable
         Task<ChildStartResult> StartAsync() =>
             DbRetryAsync(async c =>
             {
-                var result = await WorkflowDao.StartChildWorkflowAsync(initStatus, parent, ownerXid, ChildStartBeforeCommit, c)
+                var seams = ChildStartBeforeCommit is null && ChildStartBeforeInsert is null && ChildStartAfterInsert is null
+                    ? null
+                    : new ChildStartSeams(ChildStartBeforeCommit, ChildStartBeforeInsert, ChildStartAfterInsert);
+                var result = await WorkflowDao.StartChildWorkflowAsync(initStatus, parent, ownerXid, seams, c)
                     .ConfigureAwait(false);
                 if (ChildStartAfterCommit is { } afterCommit)
                     await afterCommit(c).ConfigureAwait(false);

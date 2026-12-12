@@ -184,14 +184,21 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   `operation_outputs` row at N with the child's workflow name and `child_workflow_id`) are written together, only
   while the parent is `PENDING` under its execution's owner token, which the transaction locks first (PostgreSQL: a
   row lock; SQLite: an immediate transaction). A parent cancelled or recovered since gets
-  `DbosWorkflowOwnershipLostException`, and nothing is written. A failure before the commit leaves neither row.
+  `DbosWorkflowOwnershipLostException`, and nothing is written. A failure before the commit leaves neither row. The
+  database's entry (`WorkflowDao.StartChildWorkflowAsync`) refuses with `ArgumentException`, before any statement, a
+  start without the parent execution's owner token or whose child row names another parent.
 - **Replay.** A replay of the parent returns a handle on the recorded child and starts nothing. The recorded operation
   must be a child start of the same workflow name, else `DbosUnexpectedStepException`; a step replayed where a child
   start was recorded is refused the same way, and the exception names both kinds.
 - **Found rows.** A child ID that a row of another registration holds (another name, class or instance), or a
   deduplication ID that another workflow holds on the queue, is refused with `DbosConflictingWorkflowException` or
   `DbosQueueDuplicatedException`. The parent records the refusal, so a replay throws it again, with its type, even if
-  the other row changed or is gone since. Any other found row, also one that failed or was dead-lettered, is
+  the other row changed or is gone since; a deduplication refusal's record also holds the refused queue name and
+  deduplication ID (as the operation's output), which its replay throws whatever the replaying call passes. A row that
+  kept the child's insert out but is gone when the start reads it (another transaction removed it in between: on
+  PostgreSQL, where each statement reads anew) is no answer: the insert is tried again, at most 3 times in all, then
+  the start throws `DbosWorkflowExecutionConflictException` and records nothing, so the parent's replay tries the slot
+  again. Any other found row, also one that failed or was dead-lettered, is
   **attached**: the start records it and returns a handle, and its end (its error, or
   `DbosMaxRecoveryAttemptsExceededException`) comes when the handle is awaited. Java throws for a found dead-lettered
   row before recording; this port attaches it, so that the parent's replay is the same whatever happens to the row.
@@ -201,7 +208,14 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
 - **A lost acknowledgement.** The owner token of the child is made before the first write and kept across the
   start's retries, so a retry after a commit whose reply was lost finds its own start and runs the child once.
 - **Timeout and deadline** (as Java's `resolveTimeoutAndDeadline`): a deadline given for the call wins; else a given
-  timeout (or `Timeout.None`, for neither); else the child takes the parent's deadline, never its timeout.
+  timeout (or `Timeout.None`, for neither); else the child takes the parent's stored deadline, never its timeout. A
+  child started directly with a timeout is stored with the deadline its start time plus the timeout (as Java's
+  `insertWorkflowStatus`), at most the last millisecond a `DateTimeOffset` holds; a queued child's claim sets its
+  deadline. A top-level direct start still stores no deadline for its timeout. The stored deadline is checked when
+  the workflow is admitted to run (past it, the workflow is cancelled instead); it does not interrupt a body that
+  already runs.
+- **The child's context.** A child's body sees no `DbosContext.Parent`, `Timeout` or `Deadline`, whether it was
+  started directly, claimed from its queue or recovered; its row's `parent_workflow_id` names the parent.
 - **From a step: refused.** A start from inside a step throws `InvalidOperationException` (as Java): a step can run
   more than once (its retries, a crash before its checkpoint), and each run would start one more workflow. Nothing is
   started or recorded and no function ID is taken; the step fails as with any exception of its body. **Upgrade note:**
@@ -210,7 +224,9 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
 - **Not a child.** A start outside any workflow, or through another DBOS instance than the one that runs the body, is
   unchanged: an unrelated workflow.
 - **`ListWorkflowsAsync` order (changed).** Rows with the same `created_at` are now ordered by workflow ID, in the
-  list's direction, so pages never repeat or skip a row. Rows with different `created_at` keep their order.
+  list's direction, so the order is total: pages read with `Limit` and `Offset` over a result set that does not change
+  between them repeat and skip no row. Rows added or removed between two pages still shift the offsets, and can make
+  a row repeat or be skipped. Rows with different `created_at` keep their order.
 
 Not yet (later parts of the same work): awaiting a child in a body is not recorded (`GetResultAsync` polls, as before),
 a `[Workflow]` method called through its proxy still throws `NotSupportedException`, cancelling a parent does not
@@ -219,8 +235,9 @@ the next recovery of its executor. A refusal recorded by a serializer other than
 serializer rebuilds it.
 
 Provider API (for a dialect outside this repository): `WorkflowDao.StartChildWorkflowAsync` (new) holds the rules,
-over a `ChildStartSession` (new) that a dialect opens in `WorkflowDao.BeginChildStartAsync` (new, virtual: without it a
-child start throws `NotSupportedException`); new records `ChildStartParent` and `ChildStartResult`, and
+over a `ChildStartSession` (new; it owns the connection and the transaction, commits, and on disposal rolls back what
+was not committed and closes the connection) that a dialect opens in `WorkflowDao.BeginChildStartAsync` (new, virtual:
+without it a child start throws `NotSupportedException`); new records `ChildStartParent` and `ChildStartResult`, and
 `SystemDatabase.StartChildWorkflowAsync`. `StepsDao.CheckStepExecutionTxnAsync` must refuse a recorded child start
 (`StepsDao.ThrowIfNotTheStep`, new).
 

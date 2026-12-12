@@ -231,7 +231,8 @@ public sealed class DbosExecutor : IAsyncDisposable
             Deadline: deadline,
             ParentWorkflowId: parentId,
             Serialization: _serializer.Name);
-        var parent = new ChildStartParent(parentId, functionId, context.OwnerXid, context.RowSerializer ?? _serializer);
+        var parent = new ChildStartParent(
+            parentId, functionId, context.OwnerXid ?? string.Empty, context.RowSerializer ?? _serializer);
 
         var result = await _db.StartChildWorkflowAsync(initStatus, parent, ownerXid, ct).ConfigureAwait(false);
 
@@ -239,25 +240,28 @@ public sealed class DbosExecutor : IAsyncDisposable
             throw result.Refusal;
         if (result.RecordedRefusal is not null)
             throw ChildStartRefusals.Replay(
-                result.RecordedRefusal, result.RecordedRefusalSerialization, _serializer, result.ChildWorkflowId, opts);
+                result.RecordedRefusal, result.RecordedRefusalOutput, result.RecordedRefusalSerialization, _serializer,
+                result.ChildWorkflowId);
 
         if (!result.ShouldExecuteOnThisExecutor)
             return new WorkflowHandleDbPoll<T>(_db, _serializer, result.ChildWorkflowId);
 
+        // The body's context is the one a queued or recovered child gets from its claim: no public Parent, Timeout or
+        // Deadline; the stored deadline (DeadlineEpochMs) is its children's, as on every path.
         var admitted = new WorkflowInitResult(WorkflowState.Pending, result.DeadlineEpochMs, true, result.Serialization)
         {
             OwnerXid = result.OwnerXid,
         };
         return await RunAdmittedWorkflowAsync<T>(
-            workflow, args, result.ChildWorkflowId, new WorkflowInfo(parentId, functionId), timeout, deadline, admitted)
+            workflow, args, result.ChildWorkflowId, parent: null, timeout: null, deadline: null, admitted)
             .ConfigureAwait(false);
     }
 
     // A child's timeout and deadline, as Java's DBOSContext.resolveTimeoutAndDeadline: a deadline given for the call wins;
-    // else an explicit timeout, stored as a top-level start stores it (a queue's claim sets the deadline from it; a
-    // direct start does not, today, for any workflow); else Timeout.None gives neither; else (no timeout, or
-    // Timeout.Inherit) the parent's deadline, never its timeout: the timeout is the parent's own budget, already spent
-    // down to that deadline.
+    // else an explicit timeout (the start stores a direct child's deadline as its insert time plus the timeout, as Java's
+    // insertWorkflowStatus; a queued child's claim sets it); else Timeout.None gives neither; else (no timeout, or
+    // Timeout.Inherit) the parent's stored deadline, never its timeout: the timeout is the parent's own budget, already
+    // spent down to that deadline.
     private static (TimeSpan? Timeout, DateTimeOffset? Deadline) ResolveChildTimeout(
         StartWorkflowOptions opts, long? parentDeadlineEpochMs) =>
         opts switch

@@ -1,3 +1,4 @@
+using System.Data.Common;
 using Dbos.Transact.Workflow.Internal;
 
 namespace Dbos.Transact.Database.Daos;
@@ -6,15 +7,34 @@ namespace Dbos.Transact.Database.Daos;
 /// The transaction of one child start, opened by a dialect (<see cref="WorkflowDao.BeginChildStartAsync" />): the
 /// statements it needs, each run in that transaction. The rules that use them are
 /// <see cref="WorkflowDao.StartChildWorkflowAsync" />'s, the same for every dialect. Disposing it without
-/// <see cref="CommitAsync" /> rolls everything back.
+/// <see cref="CommitAsync" /> rolls everything back, and closes the connection whatever the rollback or the
+/// transaction's disposal throws.
 /// </summary>
 public abstract class ChildStartSession : IAsyncDisposable
 {
+    private bool _committed;
+
+    /// <param name="connection">An open connection, which the session owns from here on.</param>
+    /// <param name="transaction">The connection's transaction, which every statement of the session runs in.</param>
+    protected ChildStartSession(DbConnection connection, DbTransaction transaction)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(transaction);
+        Connection = connection;
+        Transaction = transaction;
+    }
+
+    /// <summary>The session's connection.</summary>
+    protected DbConnection Connection { get; }
+
+    /// <summary>The session's transaction.</summary>
+    protected DbTransaction Transaction { get; }
     /// <summary>The parent's row as the fence reads it.</summary>
     public sealed record ParentRow(string Status, string? OwnerXid);
 
     /// <summary>What the parent recorded at one function ID.</summary>
-    public sealed record OperationRow(string FunctionName, string? ChildWorkflowId, string? Error, string? Serialization);
+    public sealed record OperationRow(
+        string FunctionName, string? ChildWorkflowId, string? Output, string? Error, string? Serialization);
 
     /// <summary>The child's row as a start reads it.</summary>
     public sealed record ChildRow(
@@ -46,12 +66,53 @@ public abstract class ChildStartSession : IAsyncDisposable
     /// <summary>The child's row, or null.</summary>
     protected internal abstract Task<ChildRow?> ReadChildAsync(string childWorkflowId, CancellationToken ct);
 
+    /// <summary>
+    /// The ID of the workflow that holds <paramref name="deduplicationId" /> on <paramref name="queueName" /> (the
+    /// constraint a queued insert meets besides the ID's), or null.
+    /// </summary>
+    protected internal abstract Task<string?> ReadDeduplicationHolderAsync(
+        string queueName, string deduplicationId, CancellationToken ct);
+
     /// <summary>Inserts the parent's operation; a row already at its function ID is an error.</summary>
     protected internal abstract Task InsertOperationAsync(StepResult operation, long nowEpochMs, CancellationToken ct);
 
     /// <summary>Commits the transaction.</summary>
-    protected internal abstract Task CommitAsync(CancellationToken ct);
+    protected internal async Task CommitAsync(CancellationToken ct)
+    {
+        await Transaction.CommitAsync(ct).ConfigureAwait(false);
+        _committed = true;
+    }
 
-    /// <summary>Rolls back what was not committed and closes the connection.</summary>
-    public abstract ValueTask DisposeAsync();
+    /// <summary>
+    /// Rolls back what was not committed, disposes the transaction and closes the connection: the connection is closed
+    /// even when the transaction's disposal throws (which is then rethrown).
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            try
+            {
+                if (!_committed)
+                    await Transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (DbException)
+            {
+                // The connection broke: the server rolls the transaction back.
+            }
+            catch (InvalidOperationException)
+            {
+                // The transaction already ended (a failed commit).
+            }
+            finally
+            {
+                await Transaction.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            await Connection.DisposeAsync().ConfigureAwait(false);
+        }
+        GC.SuppressFinalize(this);
+    }
 }

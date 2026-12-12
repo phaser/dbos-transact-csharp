@@ -29,14 +29,21 @@ waits, cancel cascades and the repair of stuck children come in later parts.
   step". The child's ID is the given one or `"<parentId>-<N>"` (Java's `"%s-%d"`).
 - **One transaction** (`WorkflowDao.StartChildWorkflowAsync`, the rules once for both dialects, over a dialect's
   `ChildStartSession`):
+  0. The call must carry the parent execution's owner token and a child row that names the parent
+     (`ArgumentException` otherwise, before any statement).
   1. Fence: lock the parent's row (PostgreSQL `FOR NO KEY UPDATE`, the lock a step record's owner check takes; SQLite
      an immediate transaction) and check it is `PENDING` under the execution's owner token.
   2. Slot first: an operation at N must be a child start (a row with `child_workflow_id`) of the same name; it
      returns the recorded child or the recorded refusal, and nothing is inserted.
   3. Insert the child without touching a found row (PostgreSQL `ON CONFLICT DO NOTHING` without a target, which also
-     covers the deduplication index; SQLite `INSERT OR IGNORE`). No row afterwards = deduplication refusal; a found
-     row of another name, class or instance = conflict refusal; any other found row = attachment.
-  4. Record the operation: the child's name and ID, and for a refusal the serialized refusal.
+     covers the deduplication index; SQLite `INSERT OR IGNORE`). The insert does not say which constraint it met, so
+     the child's ID is read, then the deduplication holder: a found row of another name, class or instance = conflict
+     refusal; another found row = attachment; a holder = deduplication refusal; neither (PostgreSQL READ COMMITTED:
+     the row was removed after the insert met it) = insert again, at most `ChildInsertAttempts` (3) times, then
+     `DbosWorkflowExecutionConflictException` with nothing recorded, so the slot stays replayable.
+  4. Record the operation: the child's name and ID, and for a refusal the serialized refusal (a deduplication
+     refusal also records the refused queue name and deduplication ID as the operation's output, as an object array:
+     the JSON serializer does not read back a `string[]`).
 - **Owned vs attached.** Only a child the start inserted has `parent_workflow_id` = the parent; an attached row keeps
   its own parent. The parent's operations name both kinds; `ListWorkflowsAsync(ParentWorkflowId)` lists owned ones.
 - **Lost acknowledgement (DC-6).** The child's owner token is made by the executor before the first write and reused
@@ -44,8 +51,13 @@ waits, cancel cascades and the repair of stuck children come in later parts.
   it, once. A replay in a later execution has a new token and only attaches.
 - **Typed replay of refusals.** Neither built-in serializer rebuilds `DbosConflictingWorkflowException` or
   `DbosQueueDuplicatedException` from a record (no message-only constructor). `ChildStartRefusals` reads the recorded
-  type name (the JSON format's `type`, the portable format's `name`) and rebuilds the refusal from the recorded child
-  ID, the recorded message or the call's queue fields.
+  type name (the JSON format's `type`, the portable format's `name`) and rebuilds the refusal from the record only:
+  the child ID, the message, and the recorded queue name and deduplication ID (never the replaying call's).
+- **Deadlines.** A direct child with a timeout is stored with `created_at + timeout` as its deadline (Java's
+  `insertWorkflowStatus`), saturated at `DateTimeOffset.MaxValue` because a parent's stored deadline is read back into
+  a `DateTimeOffset` for its children. The internal `DbosContext.DeadlineEpochMs` is filled from the admitted or
+  claimed row on every path; the public `Parent`, `Timeout` and `Deadline` stay empty for a child's body on every
+  path.
 
 ## Key Parameters
 
@@ -67,6 +79,8 @@ Start work from a workflow body that must happen exactly once per parent run and
   a second child beside the 0.2.x one. Rows written without an application version are claimed by every version, so a
   version bump alone does not protect them. `main` must not be released before a compatibility gate; tests replay rows
   captured from a 0.2.4 executor (`tools/capture-0.2.x-child-rows`).
+- **JSON serializer and `string[]`** (on main): `string[]` matches `object?[]` by array covariance, so
+  `DbosJsonSerializer.Serialize` writes per-element envelopes that `Deserialize` cannot read back as a `string[]`.
 - **SQLite blocks the caller.** Microsoft.Data.Sqlite's `BEGIN IMMEDIATE` waits for the lock in the calling thread, so
   a start (or a cancel) on a locked database returns its task only once it has the lock.
 - **Divergence from Java.** Java throws for a found dead-lettered child before recording it; this port attaches it and

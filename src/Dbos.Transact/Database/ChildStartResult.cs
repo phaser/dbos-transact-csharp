@@ -32,6 +32,13 @@ public sealed record ChildStartResult(
     /// <summary>A refusal an earlier start recorded at the same function ID, as it was serialized.</summary>
     public string? RecordedRefusal { get; init; }
 
+    /// <summary>
+    /// What the earlier start recorded beside its refusal, in the same serialization: for a deduplication refusal, the
+    /// refused call's queue name and deduplication ID (a list of two strings), so that its replay throws them whatever
+    /// the replaying call passes.
+    /// </summary>
+    public string? RecordedRefusalOutput { get; init; }
+
     /// <summary>The serialization <see cref="RecordedRefusal" /> was written with.</summary>
     public string? RecordedRefusalSerialization { get; init; }
 }

@@ -293,3 +293,12 @@ Each entry follows this format:
   - **Divergence from Java, on purpose**: a found dead-lettered child is attached, not refused; the end comes at the wait.
   - **0.2.x rows**: a start took no function ID before, so recovered 0.2.x parents are shifted by one; `main` must not be released before a compatibility gate. Tests replay rows captured from a 0.2.4 executor.
   - **Flow-local step marker**: `DbosContext` is shared by the flows of a body, so the step marker became an `AsyncLocal`; function IDs are taken with `Interlocked`.
+
+### 2026-12-12 — Port Decision Capture (child workflows, part 1, review D108-11..17)
+
+- **Source/Trigger**: The reviewer's findings D108-11..17 on the pull request of issue #107, with the manager's conditions.
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (the call's checks, the constraint reads and bounded retry, recorded deduplication fields, deadlines and the child's context, the `string[]` pitfall). `index.md` unchanged: no page added, its date is current.
+- **Notes**:
+  - **A vanished conflict is not a refusal**: under READ COMMITTED the row that kept the insert out can be gone at the next read; the start inserts again (bounded) and never records a deduplication refusal it did not see.
+  - **Disposal**: the session base owns the connection and transaction, and closes the connection in its own `finally`.
