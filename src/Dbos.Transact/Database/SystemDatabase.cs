@@ -21,6 +21,17 @@ public abstract class SystemDatabase : IAsyncDisposable
     // Polling interval for AwaitWorkflowResultAsync — matches Java's getResultPollingIntervalMs.
     private static readonly TimeSpan AwaitPollInterval = TimeSpan.FromMilliseconds(1000);
 
+    /// <summary>
+    /// Test seam: runs inside a child start's transaction, just before its commit. A throw rolls the start back.
+    /// </summary>
+    internal Func<CancellationToken, Task>? ChildStartBeforeCommit { get; set; }
+
+    /// <summary>
+    /// Test seam: runs after a child start's commit, inside the retried operation: a retryable throw plays a commit
+    /// whose acknowledgement was lost.
+    /// </summary>
+    internal Func<CancellationToken, Task>? ChildStartAfterCommit { get; set; }
+
     protected abstract WorkflowDao WorkflowDao { get; }
     protected abstract StepsDao StepsDao { get; }
     protected abstract QueuesDao QueuesDao { get; }
