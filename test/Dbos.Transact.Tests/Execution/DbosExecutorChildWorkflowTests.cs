@@ -278,16 +278,27 @@ file static class ChildWorkflowScenarios
     private static Task<WorkflowHandle<string>> StartParent(Dbos dbos, int n = 1, StartWorkflowOptions? options = null) =>
         dbos.StartWorkflowAsync<string>(ChildNames.Parent, ChildNames.ParentClass, null, [n], options);
 
-    private static async Task<ChildProcess> LaunchAsync(
+    private static Task<ChildProcess> LaunchAsync(
         ChildWorkflowDialect dialect,
         string executorId,
         ChildCounters counters,
         Func<ParentContext, int, Task<string>> parentBody,
         Action<SystemDatabase>? configure = null,
+        params Queue[] queues) =>
+        LaunchAsync(dialect, executorId, counters, parentBody, serializer: null, configure, queues);
+
+    // The same, with the instance's serializer (null: the default one).
+    private static async Task<ChildProcess> LaunchAsync(
+        ChildWorkflowDialect dialect,
+        string executorId,
+        ChildCounters counters,
+        Func<ParentContext, int, Task<string>> parentBody,
+        IDbosSerializer? serializer,
+        Action<SystemDatabase>? configure = null,
         params Queue[] queues)
     {
         var dbos = dialect.NewBuilder()
-            .WithOptions(o => o with { ExecutorId = executorId, Migrate = false })
+            .WithOptions(o => o with { ExecutorId = executorId, Migrate = false, Serializer = serializer ?? o.Serializer })
             .UseSystemDatabase(serializer =>
             {
                 var database = dialect.NewDatabase(serializer);
@@ -1463,6 +1474,59 @@ file static class ChildWorkflowScenarios
         Assert.Equal([(0, (string?)null), (1, $"{parent.WorkflowId}-1")], steps.Select(s => (s.FunctionId, s.ChildWorkflowId)));
     }
 
+    // A refusal is recorded in the parent row's format (the one of all its checkpoints), not in the executor's: a parent
+    // started by an executor with the portable serializer, then recovered by one with the default serializer, records
+    // its refused child start as portable.
+    public static async Task ARefusalIsRecordedInTheParentRowsFormat(ChildWorkflowDialect dialect)
+    {
+        var executorId = NewExecutorId();
+        var counters = new ChildCounters();
+        var takenId = NewId("taken");
+        await InsertRowAsync(dialect, takenId); // another workflow's row: a conflict refusal
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var never = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        string parentId;
+        await using (var portable = await LaunchAsync(dialect, executorId, counters, async (_, _) =>
+        {
+            held.TrySetResult();
+            return await never.Task;
+        }, DbosPortableSerializer.Instance))
+        {
+            parentId = (await StartParent(portable.Dbos)).WorkflowId;
+            await held.Task.WaitAsync(Wait);
+        }
+
+        await using var restarted = await LaunchAsync(dialect, executorId, counters, async (c, n) =>
+            (await Assert.ThrowsAsync<DbosConflictingWorkflowException>(
+                () => StartChild(c.Dbos, n, new StartWorkflowOptions(takenId)))).WorkflowId);
+
+        Assert.Equal(takenId, await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
+        Assert.Equal(DbosPortableSerializer.SerializerName, await dialect.Scalar(
+            "SELECT serialization FROM {T}operation_outputs WHERE workflow_uuid = @Id AND function_id = 0", [("Id", parentId)]));
+    }
+
+    // DC-10: a start in a body through another DBOS instance than the one that runs the body is not a child start: an
+    // unrelated workflow, which names no parent; the parent records nothing for it and takes no function ID.
+    public static async Task AStartThroughAnotherInstanceInABodyIsNotAChild(ChildWorkflowDialect dialect)
+    {
+        var counters = new ChildCounters();
+        await using var other = await LaunchAsync(dialect, NewExecutorId(), counters, (_, _) => Task.FromResult("unused"));
+        await using var process = await LaunchAsync(dialect, NewExecutorId(), counters, async (c, n) =>
+        {
+            var unrelated = await StartChild(other.Dbos, n);
+            var child = await StartChild(c.Dbos, n);
+            return $"{unrelated.WorkflowId}|{await unrelated.GetResultAsync()}|{child.WorkflowId}";
+        });
+
+        var parent = await StartParent(process.Dbos, 3);
+
+        var parts = (await parent.GetResultAsync().WaitAsync(Wait)).Split('|');
+        Assert.Equal(("30", $"{parent.WorkflowId}-0"), (parts[1], parts[2])); // the child took function ID 0
+        Assert.Null((await process.Dbos.GetWorkflowStatusAsync(parts[0]))!.ParentWorkflowId);
+        var step = Assert.Single(await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId));
+        Assert.Equal($"{parent.WorkflowId}-0", step.ChildWorkflowId);
+    }
+
     // A start outside any workflow is unchanged: a new ID, no parent.
     public static async Task AStartOutsideAWorkflowNamesNoParent(ChildWorkflowDialect dialect)
     {
@@ -1731,6 +1795,8 @@ public sealed class PostgresDbosExecutorChildWorkflowTests : IClassFixture<Postg
     [Fact] public Task AStartFromAStepIsRefused() => ChildWorkflowScenarios.AStartFromAStepIsRefused(_dialect);
     [Fact] public Task AStartBesideAHeldStepIsAChildStart() => ChildWorkflowScenarios.AStartBesideAHeldStepIsAChildStart(_dialect);
     [Fact] public Task AStartOutsideAWorkflowNamesNoParent() => ChildWorkflowScenarios.AStartOutsideAWorkflowNamesNoParent(_dialect);
+    [Fact] public Task AStartThroughAnotherInstanceInABodyIsNotAChild() => ChildWorkflowScenarios.AStartThroughAnotherInstanceInABodyIsNotAChild(_dialect);
+    [Fact] public Task ARefusalIsRecordedInTheParentRowsFormat() => ChildWorkflowScenarios.ARefusalIsRecordedInTheParentRowsFormat(_dialect);
     [Fact] public Task A024ParentWhoseStepIsAtTheShiftedSlotIsRefusedBeforeAnyChildStarts() => ChildWorkflowScenarios.A024ParentWhoseStepIsAtTheShiftedSlotIsRefusedBeforeAnyChildStarts(_dialect);
     [Fact] public Task A024ParentStoppedBeforeItsStepStartsASecondChild() => ChildWorkflowScenarios.A024ParentStoppedBeforeItsStepStartsASecondChild(_dialect);
     [Fact] public Task TheListByParentIsPagedInAUniqueOrder() => ChildWorkflowScenarios.TheListByParentIsPagedInAUniqueOrder(_dialect);
@@ -1836,6 +1902,8 @@ public sealed class SqliteDbosExecutorChildWorkflowTests : IAsyncLifetime, IDisp
     [Fact] public Task AStartFromAStepIsRefused() => ChildWorkflowScenarios.AStartFromAStepIsRefused(_dialect);
     [Fact] public Task AStartBesideAHeldStepIsAChildStart() => ChildWorkflowScenarios.AStartBesideAHeldStepIsAChildStart(_dialect);
     [Fact] public Task AStartOutsideAWorkflowNamesNoParent() => ChildWorkflowScenarios.AStartOutsideAWorkflowNamesNoParent(_dialect);
+    [Fact] public Task AStartThroughAnotherInstanceInABodyIsNotAChild() => ChildWorkflowScenarios.AStartThroughAnotherInstanceInABodyIsNotAChild(_dialect);
+    [Fact] public Task ARefusalIsRecordedInTheParentRowsFormat() => ChildWorkflowScenarios.ARefusalIsRecordedInTheParentRowsFormat(_dialect);
     [Fact] public Task A024ParentWhoseStepIsAtTheShiftedSlotIsRefusedBeforeAnyChildStarts() => ChildWorkflowScenarios.A024ParentWhoseStepIsAtTheShiftedSlotIsRefusedBeforeAnyChildStarts(_dialect);
     [Fact] public Task A024ParentStoppedBeforeItsStepStartsASecondChild() => ChildWorkflowScenarios.A024ParentStoppedBeforeItsStepStartsASecondChild(_dialect);
     [Fact] public Task TheListByParentIsPagedInAUniqueOrder() => ChildWorkflowScenarios.TheListByParentIsPagedInAUniqueOrder(_dialect);
