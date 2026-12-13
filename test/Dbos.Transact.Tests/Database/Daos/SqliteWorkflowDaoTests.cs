@@ -130,4 +130,18 @@ public sealed class SqliteWorkflowDaoTests : IAsyncLifetime, IDisposable
         await using var db = await CreateAsync();
         await WorkflowDaoTests.AWaitRecordIsInsertedOnlyUnderItsParentsFenceAndOnlyOnce(db, new SqliteWorkflowDao(() => new SqliteConnection(_fixture.ConnectionString)), SetStoredStateAsync);
     }
+
+    [Fact]
+    public async Task Resume_AResumeMovesOnlyACancelledRow()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AResumeMovesOnlyACancelledRow(db, SetStoredStateAsync);
+    }
+
+    [Fact]
+    public async Task Resume_AResumeThatMeetsADeduplicationIdOnTheNamedQueueChangesNoRow()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AResumeThatMeetsADeduplicationIdOnTheNamedQueueChangesNoRow(db);
+    }
 }

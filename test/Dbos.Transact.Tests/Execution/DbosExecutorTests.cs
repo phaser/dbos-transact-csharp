@@ -1053,6 +1053,61 @@ file static class DbosExecutorTests
     // The largest MaxRecoveryAttempts, 2,147,483,645 (RecoveryAttemptCount.MaxSettableLimit; a larger one is refused
     // at registration), lets a workflow run up to its last attempt, 2,147,483,646, with nothing overflowing on the way:
     // on a claimed start and on a recovery start alike.
+    // #125 (E127-2): a resume returns a cancelled workflow to a queue and changes nothing else on its row (Java and
+    // Python also clear its attempts, deadline and deduplication ID). The claim then reads the row as it was: an expired
+    // deadline cancels the workflow again before its body; a recovery count at the limit dead-letters it; a row with a
+    // timeout and no deadline gets the claim's time plus the timeout, and runs.
+    public static async Task AResumedWorkflowsClaimReadsItsDeadlineAndAttemptsAsTheyWere(
+        SystemDatabase db, Func<string, long?, Task> setStoredAttempts)
+    {
+        var executorId = Unique("exec");
+        var version = Unique("v");
+        var runner = RecoveryRunner.Start(db, executorId, version, offset: 1, maxRecoveryAttempts: 3);
+        runner.Gate.Release.SetResult();
+        var internalQueue = new Queue(Constants.DbosInternalQueue);
+        async Task<string> CancelledAsync(TimeSpan? timeout, DateTimeOffset? deadline)
+        {
+            var id = Guid.NewGuid().ToString();
+            await db.InitWorkflowStatusAsync(
+                DirectStart(id, executorId, version) with { Timeout = timeout, Deadline = deadline },
+                maxRetries: 3, isRecoveryRequest: false, isDequeuedRequest: false);
+            await db.CancelWorkflowsAsync([id]);
+            return id;
+        }
+        async Task<string> ResumedAndClaimedAsync(string id)
+        {
+            await db.ResumeWorkflowsAsync([id], queueName: null);
+            var token = Guid.NewGuid().ToString();
+            Assert.Equal([id], await ClaimAsync(db, runner.Executor, internalQueue, token));
+            return token;
+        }
+
+        var expiredAt = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 60_000);
+        var expired = await CancelledAsync(TimeSpan.FromMinutes(1), expiredAt);
+        var expiredToken = await ResumedAndClaimedAsync(expired);
+        await runner.Executor.ExecuteClaimedWorkflowAsync(expired, expiredToken, CancellationToken.None);
+        var cancelledAgain = await StatusAsync(db, expired);
+        Assert.Equal((WorkflowState.Cancelled, expiredAt), (cancelledAgain.Status, cancelledAgain.Deadline));
+        Assert.Equal(0, runner.Steps.InvocationCount); // its body never began
+
+        var exhausted = await CancelledAsync(timeout: null, deadline: null);
+        await setStoredAttempts(exhausted, 4); // the first run and 3 recoveries: the claim counts a fifth attempt
+        var exhaustedToken = await ResumedAndClaimedAsync(exhausted);
+        await Assert.ThrowsAsync<DbosMaxRecoveryAttemptsExceededException>(
+            () => runner.Executor.ExecuteClaimedWorkflowAsync(exhausted, exhaustedToken, CancellationToken.None));
+        Assert.Equal(WorkflowState.MaxRecoveryAttemptsExceeded, (await StatusAsync(db, exhausted)).Status);
+        Assert.Equal(0, runner.Steps.InvocationCount);
+
+        var tenMinutes = TimeSpan.FromMinutes(10);
+        var timedOnly = await CancelledAsync(tenMinutes, deadline: null);
+        var before = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var timedToken = await ResumedAndClaimedAsync(timedOnly);
+        var after = DateTimeOffset.UtcNow;
+        Assert.InRange((await StatusAsync(db, timedOnly)).Deadline!.Value, before + tenMinutes, after + tenMinutes);
+        var run = await runner.Executor.ExecuteClaimedWorkflowAsync(timedOnly, timedToken, CancellationToken.None);
+        Assert.Equal(7, Assert.IsType<int>(await run!.GetResultAsync().WaitAsync(Patience)));
+    }
+
     public static async Task TheLargestMaxRecoveryAttemptsRunsAWorkflowUpToItsLastAttempt(
         SystemDatabase db, Func<string, long?, Task> setStoredAttempts, Func<string, Task> pendingWithNoToken)
     {
@@ -1610,6 +1665,13 @@ public sealed class PostgresDbosExecutorTests : IClassFixture<PostgresFixture>, 
     }
 
     [Fact]
+    public async Task AResumedWorkflowsClaimReadsItsDeadlineAndAttemptsAsTheyWere()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.AResumedWorkflowsClaimReadsItsDeadlineAndAttemptsAsTheyWere(db, SetStoredAttemptsAsync);
+    }
+
+    [Fact]
     public async Task AttemptsSaturateAtIntMaxValueAndDeadLetterCleanly()
     {
         await using var db = OpenDb();
@@ -1855,6 +1917,13 @@ public sealed class SqliteDbosExecutorTests : IAsyncLifetime, IDisposable
     {
         await using var db = OpenDb();
         await DbosExecutorTests.TheLargestMaxRecoveryAttemptsRunsAWorkflowUpToItsLastAttempt(db, SetStoredAttemptsAsync, PendingWithNoTokenAsync);
+    }
+
+    [Fact]
+    public async Task AResumedWorkflowsClaimReadsItsDeadlineAndAttemptsAsTheyWere()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.AResumedWorkflowsClaimReadsItsDeadlineAndAttemptsAsTheyWere(db, SetStoredAttemptsAsync);
     }
 
     [Fact]
