@@ -1900,6 +1900,9 @@ file static class ChildWorkflowScenarios
         counters.Hold = null;
         hold.TrySetResult();
         await admin.Dbos.ResumeWorkflowAsync<int>(childId); // PENDING again: its executor's next launch runs it
+        // Stopped before the restart: every live instance polls the internal queue that launch recovery returns the
+        // parent and the child to, and the admin instance (same workflows, same version) would run its own parent body.
+        await admin.DisposeAsync();
 
         await using var restarted = await LaunchAsync(dialect, executorId, counters, StartAndWait);
 
