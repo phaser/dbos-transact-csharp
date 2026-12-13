@@ -31,6 +31,7 @@ file static class ChildNames
     public const string Child = "child";
     public const string OtherChild = "other-child";
     public const string ContextChild = "context-child";
+    public const string TokenChild = "token-child";
     public const string Parent = "parent";
 
     // Fixed class names, so the rows that a 0.2.4 executor wrote (Fixtures/ChildWorkflows) name these registrations.
@@ -88,6 +89,8 @@ file interface IChildHost
     Task<int> OtherChildAsync(int n);
 
     Task<string> ContextChildAsync(int n);
+
+    Task<string> TokenChildAsync(int n, CancellationToken ct);
 }
 
 [WorkflowClassName(ChildNames.ChildClass)]
@@ -109,6 +112,14 @@ file sealed class ChildHost(ChildCounters counters) : IChildHost
     {
         await counters.EnterAsync(DbosContext.GetWorkflowId()!);
         return n;
+    }
+
+    // Ten times its input, and whether the token that its body got can be cancelled ("False" for CancellationToken.None).
+    [Workflow(Name = ChildNames.TokenChild)]
+    public async Task<string> TokenChildAsync(int n, CancellationToken ct)
+    {
+        await counters.EnterAsync(DbosContext.GetWorkflowId()!);
+        return $"{n * 10} {ct.CanBeCanceled}";
     }
 
     // What its body's context says: Parent, Timeout and Deadline (public), then DeadlineEpochMs (the stored deadline
@@ -2853,6 +2864,70 @@ file static class ChildWorkflowScenarios
         Assert.Empty(await OperationsOf(process.Dbos, parent.WorkflowId));
     }
 
+    // P8: a proxy call's CancellationToken is its caller's only (D110-5). Its child's inputs hold null in the token's
+    // slot, and its body gets CancellationToken.None, live and when a later launch claims it again; the caller's token,
+    // cancelled, ends the call's wait, and the child runs on to its end.
+    public static async Task AProxyCallsTokenIsItsCallersOnly(ChildWorkflowDialect dialect)
+    {
+        // Live: the caller cancels its token while the child is held.
+        var counters = new ChildCounters { Hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        using var caller = new CancellationTokenSource();
+        var parentId = NewId("parent");
+        var childId = $"{parentId}-0";
+        await using (var process = await LaunchAsync(dialect, NewExecutorId(), counters, async (c, n) =>
+        {
+            try
+            {
+                return await c.Children.TokenChildAsync(n, caller.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return "the call was cancelled";
+            }
+        }))
+        {
+            var parent = await StartParent(process.Dbos, options: new StartWorkflowOptions(parentId));
+            var ended = parent.GetResultAsync();
+            if (await Task.WhenAny(counters.Entered(childId), ended).WaitAsync(Wait) == ended)
+                Assert.Fail($"The parent ended before its child started: {await ended}"); // a failed call throws here
+            var inputs = (string)(await dialect.Scalar(
+                "SELECT inputs FROM {T}workflow_status WHERE workflow_uuid = @Id", [("Id", childId)]))!;
+            Assert.Equal(new object?[] { 1, null }, (object?[])DbosJsonSerializer.Instance.Deserialize(inputs)!);
+
+            await caller.CancelAsync();
+            Assert.Equal("the call was cancelled", await parent.GetResultAsync().WaitAsync(Wait));
+            Assert.Equal(WorkflowState.Pending, (await process.Dbos.GetWorkflowStatusAsync(childId))!.Status);
+            counters.Hold.TrySetResult();
+            Assert.Equal("10 False", await process.Dbos.GetResultAsync<string>(childId).WaitAsync(Wait));
+            Assert.Equal(1, counters.Entries(childId));
+        }
+
+        // Claimed again: the child's first run is held when its DBOS instance is disposed (the call's wait ended by its
+        // token before that); the next launch recovers it from its inputs, and the replayed call waits for it.
+        var executorId = NewExecutorId();
+        var held = new ChildCounters { Hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        using var stop = new CancellationTokenSource();
+        var heldCall = Task.CompletedTask;
+        var recoveredId = await RunUntilHeldAndStopAsync(dialect, executorId, held, async (c, n) =>
+        {
+            heldCall = c.Children.TokenChildAsync(n, stop.Token);
+            var entered = held.Entered($"{DbosContext.GetWorkflowId()}-0");
+            if (await Task.WhenAny(entered, heldCall).WaitAsync(Wait) == heldCall)
+                await heldCall; // a failed call throws here
+            await entered;
+        }, beforeStop: async (_, _) =>
+        {
+            await stop.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => heldCall).WaitAsync(Wait);
+        });
+        held.Hold = null;
+        using var replayed = new CancellationTokenSource();
+        await using var restarted = await LaunchAsync(dialect, executorId, held, (c, n) => c.Children.TokenChildAsync(n, replayed.Token));
+
+        Assert.Equal("10 False", await restarted.Dbos.GetResultAsync<string>(recoveredId).WaitAsync(Wait));
+        Assert.Equal(2, held.Entries($"{recoveredId}-0"));
+    }
+
     // ── C: what a start and a wait send (DC-13, D109-10) ──────────────────────
 
     // C1: a child start and a wait on its ended child send the same statements whatever the parent's history (none, or
@@ -3110,6 +3185,7 @@ public sealed class PostgresDbosExecutorChildWorkflowTests : IClassFixture<Postg
     [Fact] public Task AProxyCallFailsAsAHandlesWaitDoesBeforeAndAfterAReplay() => ChildWorkflowScenarios.AProxyCallFailsAsAHandlesWaitDoesBeforeAndAfterAReplay(_dialect);
     [Fact] public Task AProxyCallInAStepIsRefused() => ChildWorkflowScenarios.AProxyCallInAStepIsRefused(_dialect);
     [Fact] public Task AProxyCallOutsideABodyOrThroughAnotherInstanceIsUnchanged() => ChildWorkflowScenarios.AProxyCallOutsideABodyOrThroughAnotherInstanceIsUnchanged(_dialect);
+    [Fact] public Task AProxyCallsTokenIsItsCallersOnly() => ChildWorkflowScenarios.AProxyCallsTokenIsItsCallersOnly(_dialect);
     [Fact] public Task AStartAndAWaitSendTheSameKeyedStatementsWhateverTheParentsHistory() => ChildWorkflowScenarios.AStartAndAWaitSendTheSameKeyedStatementsWhateverTheParentsHistory(_dialect);
 }
 
@@ -3242,5 +3318,6 @@ public sealed class SqliteDbosExecutorChildWorkflowTests : IAsyncLifetime, IDisp
     [Fact] public Task AProxyCallFailsAsAHandlesWaitDoesBeforeAndAfterAReplay() => ChildWorkflowScenarios.AProxyCallFailsAsAHandlesWaitDoesBeforeAndAfterAReplay(_dialect);
     [Fact] public Task AProxyCallInAStepIsRefused() => ChildWorkflowScenarios.AProxyCallInAStepIsRefused(_dialect);
     [Fact] public Task AProxyCallOutsideABodyOrThroughAnotherInstanceIsUnchanged() => ChildWorkflowScenarios.AProxyCallOutsideABodyOrThroughAnotherInstanceIsUnchanged(_dialect);
+    [Fact] public Task AProxyCallsTokenIsItsCallersOnly() => ChildWorkflowScenarios.AProxyCallsTokenIsItsCallersOnly(_dialect);
     [Fact] public Task AStartAndAWaitSendTheSameKeyedStatementsWhateverTheParentsHistory() => ChildWorkflowScenarios.AStartAndAWaitSendTheSameKeyedStatementsWhateverTheParentsHistory(_dialect);
 }

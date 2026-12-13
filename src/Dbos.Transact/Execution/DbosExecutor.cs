@@ -601,6 +601,14 @@ public sealed class DbosExecutor : IAsyncDisposable
             _ => throw new DbosWorkflowInputsException(
                 workflowId, serialization, $"they decode to {decoded?.GetType().Name ?? "null"}, not an argument array"),
         };
+        // A null where the method takes a CancellationToken is CancellationToken.None: what a proxy call stores for the
+        // token, which never reaches its child (WithoutCancellationTokens).
+        var parameters = workflow.WorkflowMethod.GetParameters();
+        for (var i = 0; i < parameters.Length && i < args.Length; i++)
+        {
+            if (args[i] is null && parameters[i].ParameterType == typeof(CancellationToken))
+                args[i] = CancellationToken.None;
+        }
         try
         {
             return ArgumentCoercion.Coerce(args, workflow.WorkflowMethod);
@@ -676,7 +684,7 @@ public sealed class DbosExecutor : IAsyncDisposable
                 $"Workflow '{name}' (class={className}, instance={instanceName}) is not registered.");
 
         var functionId = context.ReserveFunctionIds(2);
-        var handle = await StartChildWorkflowAsync<object?>(workflow, args, options: null, context, functionId, ct)
+        var handle = await StartChildWorkflowAsync<object?>(workflow, WithoutCancellationTokens(method, args), options: null, context, functionId, ct)
             .ConfigureAwait(false);
         var (live, admissionToken) = handle is WorkflowHandleTcs<object?> running
             ? (running.Live, running.AdmissionToken)
@@ -686,6 +694,22 @@ public sealed class DbosExecutor : IAsyncDisposable
         var resultType = StepResultType(method);
         var value = end.Give(resultType ?? typeof(object), _serializer);
         return resultType is null ? null : value;
+    }
+
+    // A proxy call's arguments as its child gets them (issue #109): the call's CancellationToken is its caller's, for the
+    // call's own start and wait, and never the child's. The child's inputs hold null in its slot (no serializer takes a
+    // token), and its body gets CancellationToken.None: live, as reflection passes a null for a value type, and when it
+    // is claimed again, through DecodeInputs.
+    private static object?[] WithoutCancellationTokens(MethodInfo method, object?[] args)
+    {
+        var parameters = method.GetParameters();
+        var durable = (object?[])args.Clone();
+        for (var i = 0; i < parameters.Length && i < durable.Length; i++)
+        {
+            if (parameters[i].ParameterType == typeof(CancellationToken))
+                durable[i] = null;
+        }
+        return durable;
     }
 
     // ── Step execution ────────────────────────────────────────────────────────
