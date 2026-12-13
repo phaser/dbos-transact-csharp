@@ -160,9 +160,12 @@ Start work from a workflow body that must happen exactly once per parent run and
   failed by a mismatch reports `InvalidOperationException("[type] message")` to its waiter.
 - A top-level direct start with only a timeout stores no deadline (a claim sets it for a queued one); a direct child
   stores one (above).
-- **The wait's stored form is provisional.** Two encodings were weighed: the pair above with a refusal of a child
-  start named `DBOS.getResult`, or a versioned envelope. Only `RecordedWait` changes with the choice. Until then a
-  child started under that name is read as a wait on its replay, and refused.
+- **The wait's stored form: the pair, with the name reserved (the owner's choice).** Of the two encodings weighed
+  (the pair with a refusal of a child start named `DBOS.getResult`, or a versioned envelope), the pair is kept: a
+  child start of a workflow named exactly `DBOS.getResult` (start, queued start, proxy call) is refused with
+  `InvalidOperationException` before any function ID is taken, and `WorkflowDao.StartChildWorkflowAsync` refuses such
+  a row (`ArgumentException`), so a start's record never carries the wait's name. Top-level starts, queue claims and
+  steps of that name are unchanged. No other DBOS library reserves the name.
 - **0.2.x rows (DC-9) also for waits.** A 0.2.x wait took no ID, so a 0.2.x workflow in flight whose body only waited
   is shifted too: drain it before the upgrade.
 - **Synchronous throw.** A `[Workflow]` method that throws before it returns its task records the reflection's

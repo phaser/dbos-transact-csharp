@@ -47,6 +47,9 @@ file static class ChildNames
     // What a recorded wait's operation is named (issue #109), as in the other DBOS libraries.
     public const string GetResult = "DBOS.getResult";
 
+    // The class of WaitNamedHost, whose one workflow is named GetResult.
+    public const string WaitNamedClass = "child-test-wait-named";
+
     // The workflows of ShapeHost, one per return shape of a proxy call.
     public const string ShapeClass = "child-test-shapes";
     public const string ShapeTaskOfT = "shape-task-of-t";
@@ -200,6 +203,23 @@ file sealed class ShapeHost(ChildCounters counters) : IShapeHost
     }
 }
 
+file interface IWaitNamedHost
+{
+    Task<int> NamedLikeTheWaitAsync(int n);
+}
+
+// A workflow named like a recorded wait: a child start of it is refused; it runs as before as a top-level workflow.
+[WorkflowClassName(ChildNames.WaitNamedClass)]
+file sealed class WaitNamedHost(ChildCounters counters) : IWaitNamedHost
+{
+    [Workflow(Name = ChildNames.GetResult)]
+    public async Task<int> NamedLikeTheWaitAsync(int n)
+    {
+        await counters.EnterAsync(DbosContext.GetWorkflowId()!);
+        return n * 10;
+    }
+}
+
 file interface IOtherClassChildHost
 {
     Task<int> ChildAsync(int n);
@@ -225,6 +245,10 @@ file interface IChildTestSteps
     // A step that has the child workflow's name: only the kind of the recorded operation tells the two apart.
     [Step(Name = ChildNames.Child)]
     Task<int> NamedLikeTheChildAsync(int value);
+
+    // A step named like a recorded wait: a step as any other (no awaited ID).
+    [Step(Name = ChildNames.GetResult)]
+    Task<int> NamedLikeTheWaitAsync(int value);
 
     // A step whose body starts a workflow: refused (D1).
     [Step]
@@ -261,6 +285,7 @@ file sealed class ParentContext
     public IChildTestSteps Steps { get; set; } = null!;
     public IChildHost Children { get; set; } = null!;
     public IShapeHost Shapes { get; set; } = null!;
+    public IWaitNamedHost WaitNamed { get; set; } = null!;
     public IChildHost? OtherChildren { get; set; }
     public TaskCompletionSource StepEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource StepRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -280,6 +305,8 @@ file sealed class ChildTestSteps(ParentContext context) : IChildTestSteps
         Interlocked.Increment(ref _named);
         return Task.FromResult(value);
     }
+
+    public Task<int> NamedLikeTheWaitAsync(int value) => Task.FromResult(value + 100);
 
     public async Task<string> StartFromAStepAsync(int value)
     {
@@ -440,6 +467,7 @@ file static class ChildWorkflowScenarios
         context.Steps = dbos.RegisterProxy<IChildTestSteps>(steps);
         context.Children = dbos.RegisterProxy<IChildHost>(new ChildHost(counters));
         context.Shapes = dbos.RegisterProxy<IShapeHost>(new ShapeHost(counters));
+        context.WaitNamed = dbos.RegisterProxy<IWaitNamedHost>(new WaitNamedHost(counters));
         dbos.RegisterProxy<IChildHost>(new ChildHost(counters), ChildNames.SecondInstance);
         dbos.RegisterProxy<IOtherClassChildHost>(new OtherClassChildHost(counters));
         dbos.RegisterProxy<IParentHost>(new ParentHost(parentBody, context));
@@ -1621,6 +1649,120 @@ file static class ChildWorkflowScenarios
             await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
         Assert.Equal([(0, nameof(IChildTestSteps.AddOneAsync), (string?)null), (1, nameof(IChildTestSteps.AddOneAsync), null)],
             await OperationsOf(restarted.Dbos, parentId));
+    }
+
+    // A child start of a workflow named exactly like a recorded wait (DBOS.getResult) is refused with
+    // InvalidOperationException before any function ID is taken (also the proxy call's two): a start recorded under that
+    // name would read as a wait on its replay. No child row is written and no body runs; the next step takes the ID the
+    // start would have taken.
+    public static async Task AChildStartOfAWorkflowNamedLikeAWaitIsRefused(ChildWorkflowDialect dialect, string how)
+    {
+        var counters = new ChildCounters();
+        var queue = new Queue(NewId("wait-named-queue"));
+        await using var process = await LaunchAsync(dialect, NewExecutorId(), counters, async (c, n) =>
+        {
+            var before = await c.Steps.AddOneAsync(n);
+            Func<Task> start = how switch
+            {
+                "start" => () => c.Dbos.StartWorkflowAsync<int>(ChildNames.GetResult, ChildNames.WaitNamedClass, null, [n]),
+                "queued" => () => c.Dbos.StartWorkflowAsync<int>(
+                    ChildNames.GetResult, ChildNames.WaitNamedClass, null, [n], new StartWorkflowOptions { QueueName = queue.Name }),
+                _ => () => c.WaitNamed.NamedLikeTheWaitAsync(n),
+            };
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(start);
+            await c.Steps.AddOneAsync(before);
+            return refused.Message;
+        }, configure: null, queue);
+
+        var parent = await StartParent(process.Dbos, 1);
+        var message = await parent.GetResultAsync().WaitAsync(Wait);
+
+        Assert.Equal(RefusedName(parent.WorkflowId), message);
+        Assert.Equal([(0, nameof(IChildTestSteps.AddOneAsync), (string?)null), (1, nameof(IChildTestSteps.AddOneAsync), null)],
+            await OperationsOf(process.Dbos, parent.WorkflowId));
+        Assert.Equal(0, counters.Total);
+        Assert.Equal(0, await CountAsync(dialect, "SELECT COUNT(*) FROM {T}workflow_status WHERE name = @N", ("N", ChildNames.GetResult)));
+    }
+
+    private static string RefusedName(string parentId) =>
+        $"Workflow '{ChildNames.GetResult}' cannot be started as a child of workflow {parentId}: the name is reserved for " +
+        "the record of a wait. Start it outside a workflow body, or rename it.";
+
+    // The replay of a body that was refused such a start meets the same refusal, again taking no function ID.
+    public static async Task AChildNamedLikeAWaitIsRefusedAgainOnTheReplay(ChildWorkflowDialect dialect)
+    {
+        var counters = new ChildCounters();
+        var executorId = NewExecutorId();
+        static async Task<(int After, string Message)> UpToTheHold(ParentContext c, int n)
+        {
+            var before = await c.Steps.AddOneAsync(n);
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => c.WaitNamed.NamedLikeTheWaitAsync(n));
+            return (await c.Steps.AddOneAsync(before), refused.Message);
+        }
+        var parentId = await RunUntilHeldAndStopAsync(dialect, executorId, counters, (c, n) => UpToTheHold(c, n));
+
+        await using var restarted = await LaunchAsync(dialect, executorId, counters, async (c, n) =>
+        {
+            var (after, message) = await UpToTheHold(c, n);
+            return $"{after} {message}";
+        });
+
+        Assert.Equal($"3 {RefusedName(parentId)}", await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
+        Assert.Equal([(0, nameof(IChildTestSteps.AddOneAsync), (string?)null), (1, nameof(IChildTestSteps.AddOneAsync), null)],
+            await OperationsOf(restarted.Dbos, parentId));
+        Assert.Equal(0, counters.Total);
+    }
+
+    // The refusal is a child start's only: a top-level workflow of that name starts and runs as before, directly and
+    // through a queue; and in a body, a step of that name is a step as any other.
+    public static async Task AWorkflowOrAStepNamedLikeAWaitRunsAsBeforeOutsideAChildStart(ChildWorkflowDialect dialect)
+    {
+        var counters = new ChildCounters();
+        var queue = new Queue(NewId("wait-named-queue"));
+        await using var process = await LaunchAsync(dialect, NewExecutorId(), counters, async (c, n) =>
+        {
+            var first = await c.Steps.NamedLikeTheWaitAsync(n);
+            var again = await c.Steps.AddOneAsync(first);
+            return $"{first} {again}";
+        }, configure: null, queue);
+
+        var direct = await process.Dbos.StartWorkflowAsync<int>(ChildNames.GetResult, ChildNames.WaitNamedClass, null, [2]);
+        var queued = await process.Dbos.StartWorkflowAsync<int>(
+            ChildNames.GetResult, ChildNames.WaitNamedClass, null, [3], new StartWorkflowOptions { QueueName = queue.Name });
+        var parent = await StartParent(process.Dbos, 1);
+
+        Assert.Equal(20, await direct.GetResultAsync().WaitAsync(Wait));
+        Assert.Equal(30, await queued.GetResultAsync().WaitAsync(Wait));
+        Assert.Equal("101 102", await parent.GetResultAsync().WaitAsync(Wait));
+        Assert.Equal([(0, ChildNames.GetResult, (string?)null), (1, nameof(IChildTestSteps.AddOneAsync), null)],
+            await OperationsOf(process.Dbos, parent.WorkflowId));
+        Assert.Equal(2, counters.Total);
+    }
+
+    // The database's entry refuses a child row named like a recorded wait (ArgumentException on initStatus) before any
+    // statement, also under the parent's valid token: nothing is written.
+    public static async Task TheDatabaseRefusesAChildStartNamedLikeAWait(ChildWorkflowDialect dialect)
+    {
+        var parentId = NewId("parent");
+        var childId = NewId("child");
+        await dialect.Execute(
+            "INSERT INTO {T}workflow_status (workflow_uuid, status, name, class_name, owner_xid, created_at, updated_at) " +
+            "VALUES (@Id, 'PENDING', @Name, @Class, 'parent-token', 1, 1)",
+            [("Id", parentId), ("Name", ChildNames.Parent), ("Class", ChildNames.ParentClass)]);
+        var serializer = DbosJsonSerializer.Instance;
+        var child = new WorkflowStatusInternal(
+            childId, ChildNames.GetResult, ChildNames.WaitNamedClass, InstanceName: null, QueueName: null, DeduplicationId: null,
+            Priority: null, QueuePartitionKey: null, Delay: null, AuthenticatedUser: null, AssumedRole: null,
+            AuthenticatedRoles: null, Inputs: null, ExecutorId: "test", AppVersion: null, AppId: null, Timeout: null,
+            Deadline: null, ParentWorkflowId: parentId, Serialization: serializer.Name);
+        await using var database = dialect.NewDatabase(serializer);
+
+        var refused = await Assert.ThrowsAsync<ArgumentException>(() => database.StartChildWorkflowAsync(
+            child, new ChildStartParent(parentId, 0, "parent-token", serializer), "child-token"));
+
+        Assert.Equal("initStatus", refused.ParamName);
+        Assert.Equal(0, await CountAsync(dialect, "SELECT COUNT(*) FROM {T}workflow_status WHERE workflow_uuid = @Id", ("Id", childId)));
+        Assert.Equal(0, await CountAsync(dialect, "SELECT COUNT(*) FROM {T}operation_outputs WHERE workflow_uuid = @Id", ("Id", parentId)));
     }
 
     // ── D1: a start from a step is refused ────────────────────────────────────
@@ -3327,6 +3469,10 @@ public sealed class PostgresDbosExecutorChildWorkflowTests : IClassFixture<Postg
     [Fact] public Task AStartFromAStepIsRefused() => ChildWorkflowScenarios.AStartFromAStepIsRefused(_dialect);
     [Theory, InlineData("by-id"), InlineData("retrieved")] public Task AWaitOfABodyForItsOwnResultIsRefused(string how) => ChildWorkflowScenarios.AWaitOfABodyForItsOwnResultIsRefused(_dialect, how);
     [Fact] public Task ASelfWaitIsRefusedAgainOnTheReplay() => ChildWorkflowScenarios.ASelfWaitIsRefusedAgainOnTheReplay(_dialect);
+    [Theory, InlineData("start"), InlineData("queued"), InlineData("proxy")] public Task AChildStartOfAWorkflowNamedLikeAWaitIsRefused(string how) => ChildWorkflowScenarios.AChildStartOfAWorkflowNamedLikeAWaitIsRefused(_dialect, how);
+    [Fact] public Task AChildNamedLikeAWaitIsRefusedAgainOnTheReplay() => ChildWorkflowScenarios.AChildNamedLikeAWaitIsRefusedAgainOnTheReplay(_dialect);
+    [Fact] public Task AWorkflowOrAStepNamedLikeAWaitRunsAsBeforeOutsideAChildStart() => ChildWorkflowScenarios.AWorkflowOrAStepNamedLikeAWaitRunsAsBeforeOutsideAChildStart(_dialect);
+    [Fact] public Task TheDatabaseRefusesAChildStartNamedLikeAWait() => ChildWorkflowScenarios.TheDatabaseRefusesAChildStartNamedLikeAWait(_dialect);
     [Fact] public Task AStartBesideAHeldStepIsAChildStart() => ChildWorkflowScenarios.AStartBesideAHeldStepIsAChildStart(_dialect);
     [Fact] public Task AStartOutsideAWorkflowNamesNoParent() => ChildWorkflowScenarios.AStartOutsideAWorkflowNamesNoParent(_dialect);
     [Fact] public Task AStartThroughAnotherInstanceInABodyIsNotAChild() => ChildWorkflowScenarios.AStartThroughAnotherInstanceInABodyIsNotAChild(_dialect);
@@ -3465,6 +3611,10 @@ public sealed class SqliteDbosExecutorChildWorkflowTests : IAsyncLifetime, IDisp
     [Fact] public Task AStartFromAStepIsRefused() => ChildWorkflowScenarios.AStartFromAStepIsRefused(_dialect);
     [Theory, InlineData("by-id"), InlineData("retrieved")] public Task AWaitOfABodyForItsOwnResultIsRefused(string how) => ChildWorkflowScenarios.AWaitOfABodyForItsOwnResultIsRefused(_dialect, how);
     [Fact] public Task ASelfWaitIsRefusedAgainOnTheReplay() => ChildWorkflowScenarios.ASelfWaitIsRefusedAgainOnTheReplay(_dialect);
+    [Theory, InlineData("start"), InlineData("queued"), InlineData("proxy")] public Task AChildStartOfAWorkflowNamedLikeAWaitIsRefused(string how) => ChildWorkflowScenarios.AChildStartOfAWorkflowNamedLikeAWaitIsRefused(_dialect, how);
+    [Fact] public Task AChildNamedLikeAWaitIsRefusedAgainOnTheReplay() => ChildWorkflowScenarios.AChildNamedLikeAWaitIsRefusedAgainOnTheReplay(_dialect);
+    [Fact] public Task AWorkflowOrAStepNamedLikeAWaitRunsAsBeforeOutsideAChildStart() => ChildWorkflowScenarios.AWorkflowOrAStepNamedLikeAWaitRunsAsBeforeOutsideAChildStart(_dialect);
+    [Fact] public Task TheDatabaseRefusesAChildStartNamedLikeAWait() => ChildWorkflowScenarios.TheDatabaseRefusesAChildStartNamedLikeAWait(_dialect);
     [Fact] public Task AStartBesideAHeldStepIsAChildStart() => ChildWorkflowScenarios.AStartBesideAHeldStepIsAChildStart(_dialect);
     [Fact] public Task AStartOutsideAWorkflowNamesNoParent() => ChildWorkflowScenarios.AStartOutsideAWorkflowNamesNoParent(_dialect);
     [Fact] public Task AStartThroughAnotherInstanceInABodyIsNotAChild() => ChildWorkflowScenarios.AStartThroughAnotherInstanceInABodyIsNotAChild(_dialect);

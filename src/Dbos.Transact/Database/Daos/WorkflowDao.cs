@@ -87,6 +87,10 @@ public abstract class WorkflowDao
             throw new ArgumentException(
                 $"The child {initStatus.WorkflowId} names '{initStatus.ParentWorkflowId}' as its parent, not {parent.WorkflowId}.",
                 nameof(initStatus));
+        if (string.Equals(initStatus.WorkflowName, RecordedWait.FunctionName, StringComparison.Ordinal))
+            throw new ArgumentException(
+                $"The child {initStatus.WorkflowId} is named '{RecordedWait.FunctionName}', a name reserved for the record of a wait.",
+                nameof(initStatus));
 
         await using var session = await BeginChildStartAsync(ct).ConfigureAwait(false);
 

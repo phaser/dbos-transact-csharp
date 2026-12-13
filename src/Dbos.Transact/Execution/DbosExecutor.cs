@@ -187,12 +187,24 @@ public sealed class DbosExecutor : IAsyncDisposable
             && DbosContextHolder.Get() is { IsInWorkflow: true, IsInStep: false } context
             && ReferenceEquals(context.Executor, this))
         {
+            if (RefusedAsAChild(workflow, context) is { } refusal)
+                return Task.FromException<WorkflowHandle<T>>(refusal);
             var functionId = context.GetAndIncrementFunctionId();
             return StartChildWorkflowAsync<T>(workflow, args, options, context, functionId, ct);
         }
 
         return StartWorkflowCoreAsync<T>(workflow, args, options, parent, isDequeuedRequest, isRecoveryRequest: false, ct);
     }
+
+    // A child start of a workflow named exactly like a recorded wait is refused before any function ID is taken (the
+    // owner's choice): the name is reserved for the record of a wait, whose kind is its name with an awaited ID. A
+    // replay meets the same refusal at the same point. Outside a child start such a workflow runs as any other.
+    private static InvalidOperationException? RefusedAsAChild(RegisteredWorkflow workflow, DbosContext context) =>
+        string.Equals(workflow.WorkflowName, RecordedWait.FunctionName, StringComparison.Ordinal)
+            ? new InvalidOperationException(
+                $"Workflow '{workflow.WorkflowName}' cannot be started as a child of workflow {context.WorkflowId}: the " +
+                "name is reserved for the record of a wait. Start it outside a workflow body, or rename it.")
+            : null;
 
     // A start in a body: see StartWorkflowAsync. The owner token is made here, before the first write, and every retry
     // of the start reuses it, so a retry after a lost acknowledgement knows the committed child as its own and runs it
@@ -690,6 +702,8 @@ public sealed class DbosExecutor : IAsyncDisposable
             ?? throw new InvalidOperationException(
                 $"Workflow '{name}' (class={className}, instance={instanceName}) is not registered.");
 
+        if (RefusedAsAChild(workflow, context) is { } refusal)
+            throw refusal;
         var functionId = context.ReserveFunctionIds(2);
         var handle = await StartChildWorkflowAsync<object?>(workflow, WithoutCancellationTokens(method, args), options: null, context, functionId, ct)
             .ConfigureAwait(false);

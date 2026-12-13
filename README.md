@@ -286,9 +286,15 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   your own, set in the options, decides for itself. A `[Workflow]` method that returns `ValueTask` or
   `ValueTask<T>` now has its task awaited and its value recorded, in every start (before, the task object itself was
   taken as the value).
-- **Limits of the wait.** Its stored form is provisional: it may change before a release, so rows written by `main`
-  are not promised to replay in the release. A child started under the workflow name `DBOS.getResult` is read as a
-  recorded wait on its replay, and refused. A `[Workflow]` method that throws before it returns its task (a body that
+- **The name `DBOS.getResult` is reserved for the wait's record.** In a body (not a step), a child start of a
+  workflow whose name is exactly `DBOS.getResult` (ordinal: other casings are other names), through
+  `StartWorkflowAsync` (with or without a queue) or a proxy call, throws `InvalidOperationException` ("Workflow
+  'DBOS.getResult' cannot be started as a child of workflow <parent id>: the name is reserved for the record of a
+  wait. Start it outside a workflow body, or rename it.") before any function ID is taken: nothing is written and no
+  body runs, and a replay meets the same refusal at the same point. A top-level workflow of that name (started outside
+  a body, directly or through a queue) and a step of that name run as before. The provider API's child start
+  (`WorkflowDao.StartChildWorkflowAsync`) refuses such a child row with `ArgumentException`.
+- **Limits of the wait.** A `[Workflow]` method that throws before it returns its task (a body that
   is not `async`) records the reflection wrapper (`TargetInvocationException`) as its error, not the error it threw,
   as on 0.2.x: a handle's wait and a proxy call read that same recorded error, before and after a replay. A parent
   that waits for a child queued behind it, on a queue whose concurrency is 1, waits until its deadline, or for ever

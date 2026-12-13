@@ -10,9 +10,8 @@ namespace Dbos.Transact.Workflow.Internal;
 /// <see cref="FunctionName" /> (as the other DBOS libraries name it) with the awaited workflow's ID as the row's
 /// <c>child_workflow_id</c>; a replay returns the recorded end.
 /// <para>
-/// The row's shape here is provisional: the encoding is still to be settled (a refusal of a child workflow named
-/// <see cref="FunctionName" />, or a versioned envelope), and only this class changes with it. Until then a workflow
-/// named <see cref="FunctionName" /> that is started as a child is read as a wait on its replay, and refused.
+/// The name is reserved (the owner's choice): a child start of a workflow named <see cref="FunctionName" /> is refused,
+/// so a start's record never carries it, and the name with an awaited ID marks a wait.
 /// </para>
 /// <list type="bullet">
 /// <item>A returned or failed workflow: its row's output or error as stored, with the name of the serializer that reads
