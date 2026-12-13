@@ -47,8 +47,11 @@ file static class ChildNames
     // What a recorded wait's operation is named (issue #109), as in the other DBOS libraries.
     public const string GetResult = "DBOS.getResult";
 
-    // The class of WaitNamedHost, whose one workflow is named GetResult.
+    // The class of WaitNamedHost, whose workflows are named GetResult and GetResultOtherCase.
     public const string WaitNamedClass = "child-test-wait-named";
+
+    // The wait's name in another casing: another name.
+    public const string GetResultOtherCase = "DBOS.GetResult";
 
     // The workflows of ShapeHost, one per return shape of a proxy call.
     public const string ShapeClass = "child-test-shapes";
@@ -206,6 +209,8 @@ file sealed class ShapeHost(ChildCounters counters) : IShapeHost
 file interface IWaitNamedHost
 {
     Task<int> NamedLikeTheWaitAsync(int n);
+
+    Task<int> NamedLikeTheWaitInAnotherCaseAsync(int n);
 }
 
 // A workflow named like a recorded wait: a child start of it is refused; it runs as before as a top-level workflow.
@@ -214,6 +219,13 @@ file sealed class WaitNamedHost(ChildCounters counters) : IWaitNamedHost
 {
     [Workflow(Name = ChildNames.GetResult)]
     public async Task<int> NamedLikeTheWaitAsync(int n)
+    {
+        await counters.EnterAsync(DbosContext.GetWorkflowId()!);
+        return n * 10;
+    }
+
+    [Workflow(Name = ChildNames.GetResultOtherCase)]
+    public async Task<int> NamedLikeTheWaitInAnotherCaseAsync(int n)
     {
         await counters.EnterAsync(DbosContext.GetWorkflowId()!);
         return n * 10;
@@ -1736,6 +1748,29 @@ file static class ChildWorkflowScenarios
         Assert.Equal("101 102", await parent.GetResultAsync().WaitAsync(Wait));
         Assert.Equal([(0, ChildNames.GetResult, (string?)null), (1, nameof(IChildTestSteps.AddOneAsync), null)],
             await OperationsOf(process.Dbos, parent.WorkflowId));
+        Assert.Equal(2, counters.Total);
+    }
+
+    // The reserved name is exact (ordinal): a child named like the wait in another casing starts, runs and is waited for
+    // as any other child, through an explicit start and a proxy call.
+    public static async Task AChildNamedLikeAWaitInAnotherCaseIsAnyChild(ChildWorkflowDialect dialect)
+    {
+        var counters = new ChildCounters();
+        await using var process = await LaunchAsync(dialect, NewExecutorId(), counters, async (c, n) =>
+        {
+            var started = await c.Dbos.StartWorkflowAsync<int>(ChildNames.GetResultOtherCase, ChildNames.WaitNamedClass, null, [n]);
+            var first = await started.GetResultAsync();
+            var second = await c.WaitNamed.NamedLikeTheWaitInAnotherCaseAsync(n + 1);
+            return $"{first} {second}";
+        });
+
+        var parent = await StartParent(process.Dbos, 1);
+
+        Assert.Equal("10 20", await parent.GetResultAsync().WaitAsync(Wait));
+        var p = parent.WorkflowId;
+        Assert.Equal(
+            [(0, ChildNames.GetResultOtherCase, $"{p}-0"), Waited(1, $"{p}-0"), (2, ChildNames.GetResultOtherCase, $"{p}-2"), Waited(3, $"{p}-2")],
+            await OperationsOf(process.Dbos, p));
         Assert.Equal(2, counters.Total);
     }
 
@@ -3504,6 +3539,7 @@ public sealed class PostgresDbosExecutorChildWorkflowTests : IClassFixture<Postg
     [Theory, InlineData("start"), InlineData("queued"), InlineData("proxy")] public Task AChildStartOfAWorkflowNamedLikeAWaitIsRefused(string how) => ChildWorkflowScenarios.AChildStartOfAWorkflowNamedLikeAWaitIsRefused(_dialect, how);
     [Fact] public Task AChildNamedLikeAWaitIsRefusedAgainOnTheReplay() => ChildWorkflowScenarios.AChildNamedLikeAWaitIsRefusedAgainOnTheReplay(_dialect);
     [Fact] public Task AWorkflowOrAStepNamedLikeAWaitRunsAsBeforeOutsideAChildStart() => ChildWorkflowScenarios.AWorkflowOrAStepNamedLikeAWaitRunsAsBeforeOutsideAChildStart(_dialect);
+    [Fact] public Task AChildNamedLikeAWaitInAnotherCaseIsAnyChild() => ChildWorkflowScenarios.AChildNamedLikeAWaitInAnotherCaseIsAnyChild(_dialect);
     [Fact] public Task TheDatabaseRefusesAChildStartNamedLikeAWait() => ChildWorkflowScenarios.TheDatabaseRefusesAChildStartNamedLikeAWait(_dialect);
     [Fact] public Task AWaitsRecordStoresTheAwaitedRowsEndAsStored() => ChildWorkflowScenarios.AWaitsRecordStoresTheAwaitedRowsEndAsStored(_dialect);
     [Fact] public Task AStartBesideAHeldStepIsAChildStart() => ChildWorkflowScenarios.AStartBesideAHeldStepIsAChildStart(_dialect);
@@ -3647,6 +3683,7 @@ public sealed class SqliteDbosExecutorChildWorkflowTests : IAsyncLifetime, IDisp
     [Theory, InlineData("start"), InlineData("queued"), InlineData("proxy")] public Task AChildStartOfAWorkflowNamedLikeAWaitIsRefused(string how) => ChildWorkflowScenarios.AChildStartOfAWorkflowNamedLikeAWaitIsRefused(_dialect, how);
     [Fact] public Task AChildNamedLikeAWaitIsRefusedAgainOnTheReplay() => ChildWorkflowScenarios.AChildNamedLikeAWaitIsRefusedAgainOnTheReplay(_dialect);
     [Fact] public Task AWorkflowOrAStepNamedLikeAWaitRunsAsBeforeOutsideAChildStart() => ChildWorkflowScenarios.AWorkflowOrAStepNamedLikeAWaitRunsAsBeforeOutsideAChildStart(_dialect);
+    [Fact] public Task AChildNamedLikeAWaitInAnotherCaseIsAnyChild() => ChildWorkflowScenarios.AChildNamedLikeAWaitInAnotherCaseIsAnyChild(_dialect);
     [Fact] public Task TheDatabaseRefusesAChildStartNamedLikeAWait() => ChildWorkflowScenarios.TheDatabaseRefusesAChildStartNamedLikeAWait(_dialect);
     [Fact] public Task AWaitsRecordStoresTheAwaitedRowsEndAsStored() => ChildWorkflowScenarios.AWaitsRecordStoresTheAwaitedRowsEndAsStored(_dialect);
     [Fact] public Task AStartBesideAHeldStepIsAChildStart() => ChildWorkflowScenarios.AStartBesideAHeldStepIsAChildStart(_dialect);
