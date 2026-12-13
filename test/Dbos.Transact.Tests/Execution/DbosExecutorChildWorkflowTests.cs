@@ -2364,6 +2364,7 @@ file static class ChildWorkflowScenarios
         var attempts = new ConcurrentQueue<int>();
         var armed = Signal();
         var innerFailed = Signal();
+        var live = Signal<Task<string>>();
         var started = Signal();
         var gate = Signal();
         var clock = new ManualClock(DateTimeOffset.UtcNow);
@@ -2386,6 +2387,8 @@ file static class ChildWorkflowScenarios
                 return "unreachable";
             }
             var child = await c.Dbos.StartWorkflowAsync<string>(ChildNames.Parent, ChildNames.ParentClass, null, [2]);
+            if (child is WorkflowHandleTcs<string> running)
+                live.TrySetResult(running.Live);
             started.TrySetResult();
             await gate.Task;
             return await child.GetResultAsync();
@@ -2400,6 +2403,10 @@ file static class ChildWorkflowScenarios
         var outer = await StartParent(racing.Dbos, options: new StartWorkflowOptions(outerId));
         await started.Task.WaitAsync(Wait);
         await innerFailed.Task.WaitAsync(Wait);
+        // The body's throw comes before the executor faults the child's live task: wait for that fault itself, so no
+        // live wake comes after the gate opens, while the clock stands still.
+        var fault = await Record.ExceptionAsync(async () => await (await live.Task.WaitAsync(Wait)).WaitAsync(Wait));
+        Assert.True(fault is DbosWorkflowExecutionConflictException { IsTransient: true }, $"{fault}");
         await TakeTheTokenAsync(dialect, childId);
         gate.TrySetResult();
 
