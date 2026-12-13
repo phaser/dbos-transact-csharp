@@ -369,3 +369,19 @@ Each entry follows this format:
     record is refused (D110-9).
   - **Which waits poll**: outside the recorded scope, only the handle that a start returned while it runs the workflow
     here awaits its task; retrieved and resumed handles poll, also for a workflow that runs here.
+
+### 2026-12-13 — Port Decision Capture (child workflows, part 2: the owner's two refusals)
+
+- **Source/Trigger**: The owner's answers on the two choices held in #110: the self-wait, and the encoding of the
+  wait's record.
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (a body's wait for its own result is refused; the wait's stored
+  form is the plain pair, with the name `DBOS.getResult` reserved). `index.md` unchanged.
+- **Notes**:
+  - **The stored form is settled**: the pair (the name `DBOS.getResult` with the awaited ID), no envelope; the earlier
+    "provisional" entries above are superseded. Its stored form is now pinned by tests.
+  - **A child named like a wait is refused** before any function ID is taken (start, queued start, proxy call), and
+    the provider API's child start refuses such a row; top-level workflows and steps of that name are unchanged.
+  - **A self-wait is refused** in a body (the recorded scope) before a function ID is taken, so its replay meets the
+    same refusal; in a step it is neither recorded nor refused.
+  - Neither refusal exists in the other DBOS libraries.
