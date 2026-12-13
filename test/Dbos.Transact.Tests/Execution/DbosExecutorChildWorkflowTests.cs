@@ -2205,10 +2205,13 @@ file static class ChildWorkflowScenarios
         // meets the resume or the restart.
         var released = await firstLive.Task.WaitAsync(Wait);
         await Task.WhenAny(released).WaitAsync(Wait);
-        await admin.Dbos.ResumeWorkflowAsync<int>(childId); // PENDING again: its executor's next launch runs it
-        // Stopped before the restart: every live instance polls the internal queue that launch recovery returns the
-        // parent and the child to, and the admin instance (same workflows, same version) would run its own parent body.
+        // Stopped before the resume and the restart: the resume returns the child to the internal queue (#125), as the
+        // launch recovery returns the parent, and every live instance polls it; the admin instance (same workflows, same
+        // version) would run the child, or its own parent body. A client, which runs nothing, resumes the child; the
+        // restarted instance runs both.
         await admin.DisposeAsync();
+        await using (var client = new DbosClient(dialect.NewDatabase(DbosJsonSerializer.Instance), ownsSystemDatabase: true))
+            await client.ResumeWorkflowAsync<int>(childId);
 
         await using var restarted = await LaunchAsync(dialect, executorId, counters, StartAndWait);
 
