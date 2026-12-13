@@ -89,6 +89,23 @@ public sealed class RecordedWaitTests
         Assert.StartsWith("The wait recorded at 3 of workflow parent has ", ex.Message, StringComparison.Ordinal);
     }
 
+    // The end of a record with no serialization name names the workflow it is the end of; the row's awaited ID is
+    // checked against the wait's target, and the end must name that same workflow (D110-9): a known end for no
+    // workflow or for another one is refused, never given as a typed end for the wrong ID.
+    [Theory]
+    [InlineData("{\"end\":\"cancelled\"}")]
+    [InlineData("{\"end\":\"cancelled\",\"workflowId\":null}")]
+    [InlineData("{\"end\":\"missing\",\"workflowId\":\"other\"}")]
+    [InlineData("{\"end\":\"dead-lettered\",\"workflowId\":\"CHILD\"}")]
+    [InlineData("{\"end\":\"error-without-payload\",\"workflowId\":\"\"}")]
+    public void ARecordWithoutASerializationNameWhoseEndNamesAnotherWorkflowIsRefused(string error)
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() => RecordedWait.Decode("parent", 3, "child",
+            new WaitRecordRead("PENDING", "t", true, RecordedWait.FunctionName, Output: null, Error: error, ChildWorkflowId: "child")));
+
+        Assert.StartsWith("The wait recorded at 3 of workflow parent has an end for another workflow: ", ex.Message, StringComparison.Ordinal);
+    }
+
     private static WaitRecordRead RowOf(StepResult record) => new(
         "PENDING", "t", true, record.FunctionName, record.Output, record.Error, record.ChildWorkflowId, record.Serialization);
 }

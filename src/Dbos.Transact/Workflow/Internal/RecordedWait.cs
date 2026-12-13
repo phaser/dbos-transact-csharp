@@ -18,7 +18,8 @@ namespace Dbos.Transact.Workflow.Internal;
 /// <item>A returned or failed workflow: its row's output or error as stored, with the name of the serializer that reads
 /// it (the row's own, or the configured one for a row stored without one, frozen at the wait).</item>
 /// <item>Every other end (cancelled, dead-lettered, an error without a payload, a missing row): a fixed JSON object in
-/// the error column, <c>{"end":…,"workflowId":…}</c>, with no serialization name (NULL). An output or an error always
+/// the error column, <c>{"end":…,"workflowId":…}</c>, with no serialization name (NULL); its workflowId must be the
+/// row's awaited ID, the wait's target. An output or an error always
 /// names the serializer that reads it, so a NULL name marks these ends, and no serializer, whatever its name, is taken
 /// for one; no configured serializer reads or writes them.</item>
 /// </list>
@@ -77,7 +78,14 @@ internal static class RecordedWait
             }
             if (record is null)
                 throw new InvalidOperationException($"The wait recorded at {functionId} of workflow {parentWorkflowId} has no end.");
-            return new WaitEnd(EndKind(record.End, parentWorkflowId, functionId), record.WorkflowId);
+            var kind = EndKind(record.End, parentWorkflowId, functionId);
+            // The end names the workflow it ends, the one checked above: an end for no workflow or another one is
+            // refused, never given as a typed end for the wrong ID.
+            if (!string.Equals(record.WorkflowId, targetWorkflowId, StringComparison.Ordinal))
+                throw new InvalidOperationException(
+                    $"The wait recorded at {functionId} of workflow {parentWorkflowId} has an end for another workflow: " +
+                    $"{(record.WorkflowId is null ? "none" : $"'{record.WorkflowId}'")}, not '{targetWorkflowId}'.");
+            return new WaitEnd(kind, targetWorkflowId);
         }
         return row.Error is not null
             ? new WaitEnd(WaitEndKind.Error, targetWorkflowId, row.Error, row.Serialization)
