@@ -194,7 +194,7 @@ file static class DbosTestScenarios
 
     private static (Dbos Dbos, DbosTestStepService Steps) BuildRestartProcess(
         DbosBuilder builder, string executorId, RestartGate gate, string? appVersion = null,
-        Func<DbosOptions, DbosOptions>? options = null)
+        Func<DbosOptions, DbosOptions>? options = null, string? queueName = null)
     {
         var steps = new DbosTestStepService();
         var dbos = builder
@@ -202,15 +202,21 @@ file static class DbosTestScenarios
             .Build();
         var stepProxy = dbos.RegisterProxy<IDbosTestStepService>(steps);
         dbos.RegisterProxy<IDbosRestartWorkflowService>(new DbosRestartWorkflowService(stepProxy, gate));
+        if (queueName is not null)
+            dbos.RegisterQueue(new Queue(queueName));
         return (dbos, steps);
     }
 
-    private static async Task<string> StartAndKillAsync(DbosBuilder builder, string executorId, string? appVersion = null)
+    // With a queue name, the workflow is started on that queue and the dying process serves the queue.
+    private static async Task<string> StartAndKillAsync(
+        DbosBuilder builder, string executorId, string? appVersion = null, string? queueName = null)
     {
         var gate = new RestartGate(); // never released: the workflow stays inside its first run
-        var (dying, dyingSteps) = await LaunchRestartProcessAsync(builder, executorId, gate, appVersion);
+        var (dying, dyingSteps) = BuildRestartProcess(builder, executorId, gate, appVersion, queueName: queueName);
+        await dying.LaunchAsync();
         var handle = await dying.StartWorkflowAsync<int>(
-            nameof(DbosRestartWorkflowService.RunAsync), typeof(DbosRestartWorkflowService).FullName, null, [5]);
+            nameof(DbosRestartWorkflowService.RunAsync), typeof(DbosRestartWorkflowService).FullName, null, [5],
+            queueName is null ? null : new StartWorkflowOptions { QueueName = queueName });
         await gate.Reached.Task.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.Equal(1, dyingSteps.InvocationCount);
 
@@ -291,6 +297,42 @@ file static class DbosTestScenarios
         Assert.Equal(7, await restarted.GetResultAsync<int>(workflowId).WaitAsync(TimeSpan.FromSeconds(30)));
         Assert.Equal(1, steps.InvocationCount);
     }
+
+    // #125: a cancelled workflow runs again once it is resumed, in a process that is already launched. A process with
+    // another executor ID resumes it, so the launch's recovery has no part in the run. The workflow is started
+    // directly (queue: null) or on a queue (startQueue); the resume names a queue or none (resumeQueue).
+    private static async Task AResumedWorkflowRunsWithoutARelaunch(
+        Func<DbosBuilder> newBuilder, string? startQueue, string? resumeQueue, string expectedQueue)
+    {
+        var workflowId = await StartAndKillAsync(newBuilder(), NewExecutorId(), queueName: startQueue);
+
+        var released = new RestartGate();
+        released.Release.SetResult();
+        var servedQueue = expectedQueue == Constants.DbosInternalQueue ? null : expectedQueue;
+        var (running, steps) = BuildRestartProcess(newBuilder(), NewExecutorId(), released, queueName: servedQueue);
+        await using var _ = running;
+        await running.LaunchAsync();
+        await running.CancelWorkflowAsync(workflowId);
+        Assert.Equal(WorkflowState.Cancelled, (await running.GetWorkflowStatusAsync(workflowId))!.Status);
+
+        var handle = await running.ResumeWorkflowAsync<int>(workflowId, resumeQueue);
+
+        Assert.Equal(7, await handle.GetResultAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+        // The first step was recorded before the cancel. Only the second one runs here.
+        Assert.Equal(1, steps.InvocationCount);
+        var status = await running.GetWorkflowStatusAsync(workflowId);
+        Assert.Equal(WorkflowState.Success, status!.Status);
+        Assert.Equal(expectedQueue, status.QueueName);
+    }
+
+    public static Task AResumeRunsADirectlyStartedWorkflowOnTheInternalQueue(Func<DbosBuilder> newBuilder) =>
+        AResumedWorkflowRunsWithoutARelaunch(newBuilder, startQueue: null, resumeQueue: null, Constants.DbosInternalQueue);
+
+    public static Task AResumeRunsADirectlyStartedWorkflowOnTheQueueItNames(Func<DbosBuilder> newBuilder) =>
+        AResumedWorkflowRunsWithoutARelaunch(newBuilder, startQueue: null, resumeQueue: "resume-named-queue", "resume-named-queue");
+
+    public static Task AResumeReturnsAQueuedWorkflowToItsOwnQueue(Func<DbosBuilder> newBuilder) =>
+        AResumedWorkflowRunsWithoutARelaunch(newBuilder, startQueue: "resume-own-queue", resumeQueue: null, "resume-own-queue");
 
     private static int FreePort()
     {
@@ -509,6 +551,9 @@ public sealed class PostgresDbosTests : IClassFixture<PostgresFixture>, IAsyncLi
     [Fact] public Task ALaunchWhoseListenerThrowsStopsWhatItStartedAndCanBeRetried() => DbosTestScenarios.ALaunchWhoseListenerThrowsStopsWhatItStartedAndCanBeRetried(NewBuilder);
     [Fact] public Task WhenTheWorkersStartTheInstanceIsLaunchedAndTheAdminServerListens() => DbosTestScenarios.WhenTheWorkersStartTheInstanceIsLaunchedAndTheAdminServerListens(NewBuilder);
     [Fact] public Task AListenerThatThrowsFailsTheLaunchBeforeAnyBodyIsAdmitted() => DbosTestScenarios.AListenerThatThrowsFailsTheLaunchBeforeAnyBodyIsAdmitted(NewBuilder, () => new PostgresSystemDatabase(_fixture.ConnectionString, Schema));
+    [Fact] public Task AResumeRunsADirectlyStartedWorkflowOnTheInternalQueue() => DbosTestScenarios.AResumeRunsADirectlyStartedWorkflowOnTheInternalQueue(NewBuilder);
+    [Fact] public Task AResumeRunsADirectlyStartedWorkflowOnTheQueueItNames() => DbosTestScenarios.AResumeRunsADirectlyStartedWorkflowOnTheQueueItNames(NewBuilder);
+    [Fact] public Task AResumeReturnsAQueuedWorkflowToItsOwnQueue() => DbosTestScenarios.AResumeReturnsAQueuedWorkflowToItsOwnQueue(NewBuilder);
 }
 
 // ── SQLite ────────────────────────────────────────────────────────────────────
@@ -572,4 +617,7 @@ public sealed class SqliteDbosTests : IAsyncLifetime, IDisposable
     [Fact] public Task ALaunchWhoseListenerThrowsStopsWhatItStartedAndCanBeRetried() => DbosTestScenarios.ALaunchWhoseListenerThrowsStopsWhatItStartedAndCanBeRetried(NewBuilder);
     [Fact] public Task WhenTheWorkersStartTheInstanceIsLaunchedAndTheAdminServerListens() => DbosTestScenarios.WhenTheWorkersStartTheInstanceIsLaunchedAndTheAdminServerListens(NewBuilder);
     [Fact] public Task AListenerThatThrowsFailsTheLaunchBeforeAnyBodyIsAdmitted() => DbosTestScenarios.AListenerThatThrowsFailsTheLaunchBeforeAnyBodyIsAdmitted(NewBuilder, () => new SqliteSystemDatabase(_fixture.ConnectionString));
+    [Fact] public Task AResumeRunsADirectlyStartedWorkflowOnTheInternalQueue() => DbosTestScenarios.AResumeRunsADirectlyStartedWorkflowOnTheInternalQueue(NewBuilder);
+    [Fact] public Task AResumeRunsADirectlyStartedWorkflowOnTheQueueItNames() => DbosTestScenarios.AResumeRunsADirectlyStartedWorkflowOnTheQueueItNames(NewBuilder);
+    [Fact] public Task AResumeReturnsAQueuedWorkflowToItsOwnQueue() => DbosTestScenarios.AResumeReturnsAQueuedWorkflowToItsOwnQueue(NewBuilder);
 }

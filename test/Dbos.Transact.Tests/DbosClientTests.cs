@@ -37,6 +37,50 @@ file sealed class ClientTestWorkflowService : IClientTestWorkflowService
     [Workflow]
     public Task<int> RunAsync(int n) => _steps.AddOneAsync(n);
 }
+
+// Stops after its first step until the test lets it go: a process that never lets it go plays one that died.
+file sealed class ClientTestGate
+{
+    public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+}
+
+file sealed class CountingClientTestStepService : IClientTestStepService
+{
+    public int InvocationCount { get; private set; }
+
+    public Task<int> AddOneAsync(int value)
+    {
+        InvocationCount++;
+        return Task.FromResult(value + 1);
+    }
+}
+
+file interface IClientTestGatedWorkflowService
+{
+    Task<int> RunAsync(int n);
+}
+
+file sealed class ClientTestGatedWorkflowService : IClientTestGatedWorkflowService
+{
+    private readonly IClientTestStepService _steps;
+    private readonly ClientTestGate _gate;
+
+    public ClientTestGatedWorkflowService(IClientTestStepService steps, ClientTestGate gate)
+    {
+        _steps = steps;
+        _gate = gate;
+    }
+
+    [Workflow]
+    public async Task<int> RunAsync(int n)
+    {
+        var first = await _steps.AddOneAsync(n);
+        _gate.Reached.TrySetResult();
+        await _gate.Release.Task;
+        return await _steps.AddOneAsync(first);
+    }
+}
 #pragma warning restore CA1812
 
 // ── Shared parameterized logic ────────────────────────────────────────────────
@@ -85,6 +129,47 @@ file static class DbosClientScenarios
         var steps = await client.ListWorkflowStepsAsync(handle.WorkflowId);
         Assert.NotEmpty(steps);
     }
+
+    private static (Dbos Dbos, CountingClientTestStepService Steps) BuildGatedProcess(Func<DbosBuilder> newBuilder, ClientTestGate gate)
+    {
+        var steps = new CountingClientTestStepService();
+        var dbos = newBuilder()
+            .WithOptions(o => o with { ExecutorId = $"dbos-client-resume-{Guid.NewGuid():N}" })
+            .Build();
+        var stepProxy = dbos.RegisterProxy<IClientTestStepService>(steps);
+        dbos.RegisterProxy<IClientTestGatedWorkflowService>(new ClientTestGatedWorkflowService(stepProxy, gate));
+        return (dbos, steps);
+    }
+
+    /// <summary>#125: a workflow started directly and cancelled through a client runs again once the client resumes
+    /// it, in a process that is already launched (another executor ID, so its launch's recovery has no part).</summary>
+    public static async Task ClientResumeRunsADirectlyStartedWorkflow(Func<DbosBuilder> newBuilder, SystemDatabase clientSystemDatabase)
+    {
+        var stuck = new ClientTestGate(); // never released: the workflow stays inside its first run
+        var (dying, _) = BuildGatedProcess(newBuilder, stuck);
+        await dying.LaunchAsync();
+        var started = await dying.StartWorkflowAsync<int>(
+            nameof(ClientTestGatedWorkflowService.RunAsync), typeof(ClientTestGatedWorkflowService).FullName, null, [5]);
+        await stuck.Reached.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await dying.DisposeAsync();
+
+        var released = new ClientTestGate();
+        released.Release.SetResult();
+        var (running, steps) = BuildGatedProcess(newBuilder, released);
+        await using var __ = running;
+        await running.LaunchAsync();
+        await using var client = new DbosClient(clientSystemDatabase, ownsSystemDatabase: true);
+        await client.CancelWorkflowAsync(started.WorkflowId);
+        Assert.Equal(WorkflowState.Cancelled, (await client.GetWorkflowStatusAsync(started.WorkflowId))!.Status);
+
+        var handle = await client.ResumeWorkflowAsync<int>(started.WorkflowId);
+
+        Assert.Equal(7, await handle.GetResultAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.Equal(1, steps.InvocationCount);
+        var status = await client.GetWorkflowStatusAsync(started.WorkflowId);
+        Assert.Equal(WorkflowState.Success, status!.Status);
+        Assert.Equal(Constants.DbosInternalQueue, status.QueueName);
+    }
 }
 
 // ── Postgres ──────────────────────────────────────────────────────────────────
@@ -115,6 +200,11 @@ public sealed class PostgresDbosClientTests : IClassFixture<PostgresFixture>, IA
         var client = new PostgresSystemDatabase(_fixture.ConnectionString, Schema);
         return DbosClientScenarios.ClientObservesWorkflowFromSeparateConnection(builder, client);
     }
+
+    [Fact]
+    public Task ClientResumeRunsADirectlyStartedWorkflow() => DbosClientScenarios.ClientResumeRunsADirectlyStartedWorkflow(
+        () => Dbos.Builder("dbos-client-pg").WithOptions(o => o with { Migrate = false }).UsePostgres(_fixture.ConnectionString, Schema),
+        new PostgresSystemDatabase(_fixture.ConnectionString, Schema));
 }
 
 // ── SQLite ────────────────────────────────────────────────────────────────────
@@ -143,4 +233,9 @@ public sealed class SqliteDbosClientTests : IAsyncLifetime, IDisposable
         var client = new SqliteSystemDatabase(_fixture.ConnectionString);
         return DbosClientScenarios.ClientObservesWorkflowFromSeparateConnection(builder, client);
     }
+
+    [Fact]
+    public Task ClientResumeRunsADirectlyStartedWorkflow() => DbosClientScenarios.ClientResumeRunsADirectlyStartedWorkflow(
+        () => Dbos.Builder("dbos-client-sqlite").WithOptions(o => o with { Migrate = false }).UseSqlite(_fixture.ConnectionString),
+        new SqliteSystemDatabase(_fixture.ConnectionString));
 }
