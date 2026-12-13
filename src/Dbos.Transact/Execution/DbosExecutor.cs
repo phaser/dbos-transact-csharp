@@ -512,6 +512,12 @@ public sealed class DbosExecutor : IAsyncDisposable
         if (DbosContextHolder.Get() is not { IsInWorkflow: true, IsInStep: false } context
             || !ReferenceEquals(context.Executor, this))
             return null;
+        // A body's own end comes only after this wait: refused before anything is taken or recorded (the owner's
+        // choice), where it would otherwise wait until the body's deadline, or for ever without one. A replay meets the
+        // same refusal at the same point, so the IDs around it stay the same.
+        if (string.Equals(workflowId, context.WorkflowId, StringComparison.Ordinal))
+            return Task.FromException<T>(new InvalidOperationException(
+                $"Workflow {workflowId} cannot wait for its own result: its end comes only after this wait."));
         var functionId = context.GetAndIncrementFunctionId();
         return AwaitRecordedAsync<T>(context, functionId, workflowId, live, admissionToken, missingIsAnEnd, ct);
     }

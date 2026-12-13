@@ -292,8 +292,13 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   is not `async`) records the reflection wrapper (`TargetInvocationException`) as its error, not the error it threw,
   as on 0.2.x: a handle's wait and a proxy call read that same recorded error, before and after a replay. A parent
   that waits for a child queued behind it, on a queue whose concurrency is 1, waits until its deadline, or for ever
-  without one. A body that awaits its own workflow ID waits until its deadline, which cancels it, or for ever without
-  one.
+  without one.
+- **A wait for one's own result is refused.** In a body (the recorded scope above), a wait whose workflow ID is the
+  body's own, through `Dbos.GetResultAsync(id)` or a handle's `GetResultAsync` (for one, from `RetrieveWorkflow`),
+  throws `InvalidOperationException` ("Workflow <id> cannot wait for its own result: its end comes only after this
+  wait.") at once: no function ID is taken and nothing is recorded, and a replay meets the same refusal at the same
+  point. Before, it waited until the body's deadline, which cancelled the body, or for ever without one. A wait in a
+  step is outside the recorded scope and not refused: it still lasts until the deadline, or for ever without one.
 - **Divergences from the other DBOS libraries.** Java and TypeScript can answer a wait from the live result; this port
   answers from the row only. TypeScript leaves out of the record only its own cancellation and suspension; this port
   also leaves out database faults. Python records after the wait and does not read its record on replay; this port's

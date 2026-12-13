@@ -105,6 +105,10 @@ wait and the proxy call; cancel cascades and the repair of stuck children come i
   another one is refused (`InvalidOperationException`, D110-9), never given as a typed end for the wrong ID. A missing
   row ends only a recorded wait on a child start's handle and a proxy call's wait (`DbosNonExistentWorkflowException`);
   a retrieved handle and a wait by ID keep polling, as Java's `failIfMissing`.
+- **Self-wait refused (the owner's choice).** `TryAwaitRecorded` refuses a wait whose target is the body's own ID
+  (`InvalidOperationException`) before it takes a function ID; a replay meets the same refusal, so the IDs around it
+  stay. A wait in a step is outside the recorded scope and not refused (it lasts until the deadline). No other DBOS
+  library refuses it.
 - **Kinds** (pair encoding, `RecordedWait`, the one encoder and decoder): a step is (any name, no child ID), a child
   start (its workflow name, a child ID), a wait (`DBOS.getResult`, a child ID). The step check, the start's replay
   and the wait's replay each refuse the other kinds with `DbosUnexpectedStepException`; the wait's replay also

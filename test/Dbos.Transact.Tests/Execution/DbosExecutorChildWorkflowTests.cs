@@ -1562,6 +1562,67 @@ file static class ChildWorkflowScenarios
         Assert.Equal(1, counters.Entries(sharedId));
     }
 
+    // ── The owner's refusals (issue #109) ─────────────────────────────────────
+
+    // A body that waits for its own result, by its ID or through a retrieved handle, is refused at once with
+    // InvalidOperationException: its end comes only after the wait. No function ID is taken and nothing is recorded, so
+    // the next step takes the ID the wait would have taken. Before, the wait polled until the parent's deadline, or for
+    // ever without one.
+    public static async Task AWaitOfABodyForItsOwnResultIsRefused(ChildWorkflowDialect dialect, string how)
+    {
+        var counters = new ChildCounters();
+        await using var process = await LaunchAsync(dialect, NewExecutorId(), counters, async (c, n) =>
+        {
+            var before = await c.Steps.AddOneAsync(n);
+            var self = DbosContext.GetWorkflowId()!;
+            Func<Task> wait = how switch
+            {
+                "by-id" => () => c.Dbos.GetResultAsync<string>(self),
+                _ => () => c.Dbos.RetrieveWorkflow<string>(self).GetResultAsync(),
+            };
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(wait);
+            await c.Steps.AddOneAsync(before);
+            return refused.Message;
+        });
+
+        var parent = await StartParent(process.Dbos, 1);
+        var message = await parent.GetResultAsync().WaitAsync(Wait);
+
+        Assert.Equal(
+            $"Workflow {parent.WorkflowId} cannot wait for its own result: its end comes only after this wait.", message);
+        Assert.Equal([(0, nameof(IChildTestSteps.AddOneAsync), (string?)null), (1, nameof(IChildTestSteps.AddOneAsync), null)],
+            await OperationsOf(process.Dbos, parent.WorkflowId));
+        Assert.Equal(WorkflowState.Success, (await process.Dbos.GetWorkflowStatusAsync(parent.WorkflowId))!.Status);
+    }
+
+    // The replay of a body that was refused a self-wait meets the same refusal, again taking no function ID: the steps
+    // around it replay from their checkpoints at the same IDs.
+    public static async Task ASelfWaitIsRefusedAgainOnTheReplay(ChildWorkflowDialect dialect)
+    {
+        var counters = new ChildCounters();
+        var executorId = NewExecutorId();
+        static async Task<(int After, string Message)> UpToTheHold(ParentContext c, int n)
+        {
+            var before = await c.Steps.AddOneAsync(n);
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => c.Dbos.GetResultAsync<string>(DbosContext.GetWorkflowId()!));
+            return (await c.Steps.AddOneAsync(before), refused.Message);
+        }
+        var parentId = await RunUntilHeldAndStopAsync(dialect, executorId, counters, (c, n) => UpToTheHold(c, n));
+
+        await using var restarted = await LaunchAsync(dialect, executorId, counters, async (c, n) =>
+        {
+            var (after, message) = await UpToTheHold(c, n);
+            return $"{after} {message}";
+        });
+
+        Assert.Equal(
+            $"3 Workflow {parentId} cannot wait for its own result: its end comes only after this wait.",
+            await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
+        Assert.Equal([(0, nameof(IChildTestSteps.AddOneAsync), (string?)null), (1, nameof(IChildTestSteps.AddOneAsync), null)],
+            await OperationsOf(restarted.Dbos, parentId));
+    }
+
     // ── D1: a start from a step is refused ────────────────────────────────────
 
     // A start from inside a step is refused (as Java): nothing is started or recorded for it, no function ID of the
@@ -3264,6 +3325,8 @@ public sealed class PostgresDbosExecutorChildWorkflowTests : IClassFixture<Postg
     [Fact] public Task AFailedOrDeadLetteredChildIsAttachedAndItsEndComesAtTheWait() => ChildWorkflowScenarios.AFailedOrDeadLetteredChildIsAttachedAndItsEndComesAtTheWait(_dialect);
     [Fact] public Task AChildOfAnotherParentIsAttachedNotAdopted() => ChildWorkflowScenarios.AChildOfAnotherParentIsAttachedNotAdopted(_dialect);
     [Fact] public Task AStartFromAStepIsRefused() => ChildWorkflowScenarios.AStartFromAStepIsRefused(_dialect);
+    [Theory, InlineData("by-id"), InlineData("retrieved")] public Task AWaitOfABodyForItsOwnResultIsRefused(string how) => ChildWorkflowScenarios.AWaitOfABodyForItsOwnResultIsRefused(_dialect, how);
+    [Fact] public Task ASelfWaitIsRefusedAgainOnTheReplay() => ChildWorkflowScenarios.ASelfWaitIsRefusedAgainOnTheReplay(_dialect);
     [Fact] public Task AStartBesideAHeldStepIsAChildStart() => ChildWorkflowScenarios.AStartBesideAHeldStepIsAChildStart(_dialect);
     [Fact] public Task AStartOutsideAWorkflowNamesNoParent() => ChildWorkflowScenarios.AStartOutsideAWorkflowNamesNoParent(_dialect);
     [Fact] public Task AStartThroughAnotherInstanceInABodyIsNotAChild() => ChildWorkflowScenarios.AStartThroughAnotherInstanceInABodyIsNotAChild(_dialect);
@@ -3400,6 +3463,8 @@ public sealed class SqliteDbosExecutorChildWorkflowTests : IAsyncLifetime, IDisp
     [Fact] public Task AFailedOrDeadLetteredChildIsAttachedAndItsEndComesAtTheWait() => ChildWorkflowScenarios.AFailedOrDeadLetteredChildIsAttachedAndItsEndComesAtTheWait(_dialect);
     [Fact] public Task AChildOfAnotherParentIsAttachedNotAdopted() => ChildWorkflowScenarios.AChildOfAnotherParentIsAttachedNotAdopted(_dialect);
     [Fact] public Task AStartFromAStepIsRefused() => ChildWorkflowScenarios.AStartFromAStepIsRefused(_dialect);
+    [Theory, InlineData("by-id"), InlineData("retrieved")] public Task AWaitOfABodyForItsOwnResultIsRefused(string how) => ChildWorkflowScenarios.AWaitOfABodyForItsOwnResultIsRefused(_dialect, how);
+    [Fact] public Task ASelfWaitIsRefusedAgainOnTheReplay() => ChildWorkflowScenarios.ASelfWaitIsRefusedAgainOnTheReplay(_dialect);
     [Fact] public Task AStartBesideAHeldStepIsAChildStart() => ChildWorkflowScenarios.AStartBesideAHeldStepIsAChildStart(_dialect);
     [Fact] public Task AStartOutsideAWorkflowNamesNoParent() => ChildWorkflowScenarios.AStartOutsideAWorkflowNamesNoParent(_dialect);
     [Fact] public Task AStartThroughAnotherInstanceInABodyIsNotAChild() => ChildWorkflowScenarios.AStartThroughAnotherInstanceInABodyIsNotAChild(_dialect);
