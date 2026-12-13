@@ -200,6 +200,32 @@ public sealed class SystemDatabaseTests
         Assert.Equal(0, dao.Inserted);
     }
 
+    // D110-3: the live task's transient fault counts only from a poll begun after the task ended. Here it ends during
+    // the first poll, whose snapshot still shows the row under this instance's admission token; the wait reads again at
+    // once, finds the row claimed by a later attempt (the fault is stale), and waits for that attempt's end.
+    [Fact]
+    public async Task AwaitRecordedEndAsync_ALiveTransientSeenOnlyByASnapshotTakenBeforeItIsNotRethrown()
+    {
+        var live = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dao = new LiveTransientWorkflowDao(duringFirstPoll: () =>
+            live.TrySetException(new DbosWorkflowExecutionConflictException("child") { IsTransient = true }));
+        var clock = new ManualClock();
+        var db = new TestSystemDatabase(dao) { Clock = clock };
+        var guard = TimeSpan.FromSeconds(30);
+
+        var wait = db.AwaitRecordedEndAsync(
+            Call(deadline: null) with { Live = live.Task, AdmissionToken = "admitted" }, CancellationToken.None);
+
+        var armed = clock.WhenArmedAsync(1);
+        if (await Task.WhenAny(wait, armed).WaitAsync(guard) == wait)
+            await wait; // a rethrown fault fails the test here, with its own exception
+        Assert.Equal(2, dao.Polls); // the first poll, then one at once
+        clock.Advance(SystemDatabase.AwaitPollInterval);
+
+        Assert.Equal(WaitEndKind.Success, (await wait.WaitAsync(guard)).Kind);
+        Assert.Equal(3, dao.Polls);
+    }
+
     private static RecordedWaitCall Call(long? deadline) => new(
         "parent", 0, "token", deadline, "child", DbosJsonSerializer.Instance, Live: null, AdmissionToken: null, MissingIsAnEnd: false);
 
@@ -241,6 +267,33 @@ public sealed class SystemDatabaseTests
             CancelledUnder = x;
             return Task.FromResult(true);
         }
+    }
+
+    // A parent PENDING under "token" whose child is PENDING under the admission token "admitted" at the first poll (the
+    // live task ends during it), under a later attempt's token at the second, and ended (SUCCESS) from the third.
+    private sealed class LiveTransientWorkflowDao(Action duringFirstPoll) : FixedWorkflowDao(null)
+    {
+        private int _polls;
+        public int Polls => Volatile.Read(ref _polls);
+
+        public override Task<WaitRecordRead> ReadWaitRecordAsync(string p, int f, CancellationToken ct = default) =>
+            Task.FromResult(new WaitRecordRead("PENDING", "token", false));
+
+        public override Task<WaitPollRead> ReadWaitPollAsync(string p, string c, CancellationToken ct = default)
+        {
+            var poll = Interlocked.Increment(ref _polls);
+            if (poll == 1)
+                duringFirstPoll();
+            return Task.FromResult(poll switch
+            {
+                1 => new WaitPollRead("PENDING", "token", "PENDING", ChildOwnerXid: "admitted"),
+                2 => new WaitPollRead("PENDING", "token", "PENDING", ChildOwnerXid: "a-later-attempt"),
+                _ => new WaitPollRead("PENDING", "token", "SUCCESS", DbosJsonSerializer.Instance.Serialize(7), null, DbosJsonSerializer.Instance.Name),
+            });
+        }
+
+        public override Task<bool> InsertWaitRecordAsync(StepResult record, string ownerXid, long s, long e, CancellationToken ct = default) =>
+            Task.FromResult(true);
     }
 
     // A parent PENDING under "token" whose wait finds its child ended (SUCCESS), or its own end recorded already; each

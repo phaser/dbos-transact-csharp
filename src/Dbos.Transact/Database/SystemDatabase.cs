@@ -276,6 +276,7 @@ public abstract class SystemDatabase : IAsyncDisposable
         while (true)
         {
             ct.ThrowIfCancellationRequested();
+            var wakeEndedBeforePoll = wake is { IsCompleted: true };
             var poll = await DbRetryAsync(
                 c => WorkflowDao.ReadWaitPollAsync(call.ParentWorkflowId, call.AwaitedWorkflowId, c), ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
@@ -290,8 +291,12 @@ public abstract class SystemDatabase : IAsyncDisposable
 
             // The live task, once ended, wakes the wait no more. Its transient fault is recovery control while the row
             // is still the attempt that this instance admitted; a row claimed again by another attempt makes it stale.
+            // Only a poll begun after the task ended says which: a task that ended during this poll is read again at
+            // once (its snapshot may predate a claim that came before the fault).
             if (wake is { IsCompleted: true })
             {
+                if (!wakeEndedBeforePoll)
+                    continue;
                 if (wake.Exception?.InnerException is DbosWorkflowExecutionConflictException { IsTransient: true } transient
                     && poll.ChildStatus == WorkflowState.Pending.ToDbString()
                     && call.AdmissionToken is not null
