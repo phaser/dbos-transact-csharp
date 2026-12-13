@@ -2,6 +2,8 @@ using System.Data;
 using System.Data.Common;
 using Dbos.Transact.Database;
 using Dbos.Transact.Database.Daos;
+using Dbos.Transact.Json;
+using Dbos.Transact.Tests.Fixtures;
 using Dbos.Transact.Workflow;
 using Dbos.Transact.Workflow.Internal;
 
@@ -65,12 +67,59 @@ public sealed class SystemDatabaseTests
         Assert.Equal(3, dao.CallCount);
     }
 
+    // The wait for a workflow's result reads the row, then waits one poll interval on the system database's clock
+    // before it reads again: no second read until that clock has moved the whole interval.
+    [Fact]
+    public async Task AwaitWorkflowResultAsync_ReadsAgainOnlyWhenItsClockMovesThePollInterval()
+    {
+        var dao = new FixedWorkflowDao(Status("wf-1", WorkflowState.Pending, output: null));
+        var clock = new ManualClock();
+        var db = new TestSystemDatabase(dao) { Clock = clock };
+        var guard = TimeSpan.FromSeconds(30);
+
+        var result = db.AwaitWorkflowResultAsync<int>("wf-1", DbosJsonSerializer.Instance);
+
+        await clock.WhenArmedAsync(1).WaitAsync(guard);
+        Assert.Equal(1, dao.Reads);
+        clock.Advance(SystemDatabase.AwaitPollInterval - TimeSpan.FromMilliseconds(1));
+        Assert.Equal(1, dao.Reads);
+
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        await clock.WhenArmedAsync(1).WaitAsync(guard);
+        Assert.Equal(2, dao.Reads);
+        Assert.False(result.IsCompleted);
+
+        dao.Status = Status("wf-1", WorkflowState.Success, output: DbosJsonSerializer.Instance.Serialize(42));
+        clock.Advance(SystemDatabase.AwaitPollInterval);
+        Assert.Equal(42, await result.WaitAsync(guard));
+        Assert.Equal(3, dao.Reads);
+    }
+
+    private static WorkflowStatus Status(string workflowId, WorkflowState state, string? output) => new(
+        WorkflowId: workflowId, Status: state, WorkflowName: "MyWorkflow",
+        ClassName: null, InstanceName: null, AuthenticatedUser: null, AssumedRole: null,
+        AuthenticatedRoles: null, Input: null, Output: output, Error: null, ExecutorId: null,
+        CreatedAt: null, UpdatedAt: null, AppVersion: null, AppId: null,
+        RecoveryAttempts: null, QueueName: null, Timeout: null, Deadline: null,
+        StartedAt: null, DeduplicationId: null, Priority: null, QueuePartitionKey: null,
+        ForkedFrom: null, ParentWorkflowId: null, WasForkedFrom: null,
+        DelayUntil: null, Serialization: null);
+
     // ── DAO stubs ─────────────────────────────────────────────────────────────
 
     private sealed class FixedWorkflowDao(WorkflowStatus? status) : WorkflowDao
     {
-        public override Task<WorkflowStatus?> GetWorkflowStatusAsync(string workflowId, CancellationToken ct = default) =>
-            Task.FromResult(status);
+        private int _reads;
+
+        public WorkflowStatus? Status { get; set; } = status;
+
+        public int Reads => Volatile.Read(ref _reads);
+
+        public override Task<WorkflowStatus?> GetWorkflowStatusAsync(string workflowId, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref _reads);
+            return Task.FromResult(Status);
+        }
 
         public override Task<WorkflowInitResult> InitWorkflowStatusAsync(WorkflowStatusInternal i, int m, bool r, bool d, CancellationToken ct = default) => throw new NotImplementedException();
         public override Task RecordWorkflowOutputAsync(string w, string? o, string? x, CancellationToken ct = default) => throw new NotImplementedException();

@@ -19,7 +19,13 @@ public abstract class SystemDatabase : IAsyncDisposable
     private const long BaseRetryDelayMs = 100;
 
     // Polling interval for AwaitWorkflowResultAsync — matches Java's getResultPollingIntervalMs.
-    private static readonly TimeSpan AwaitPollInterval = TimeSpan.FromMilliseconds(1000);
+    internal static readonly TimeSpan AwaitPollInterval = TimeSpan.FromMilliseconds(1000);
+
+    /// <summary>
+    /// The clock that the wait for a workflow's result waits on between its reads (<see cref="AwaitPollInterval" />).
+    /// The system clock; a test sets a clock it moves itself, so no wait test sleeps.
+    /// </summary>
+    internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
     /// <summary>
     /// Test seam: runs once per child start, before its first transaction (its function ID is taken, nothing is read or
@@ -230,7 +236,7 @@ public abstract class SystemDatabase : IAsyncDisposable
                 }
             }
 
-            await Task.Delay(AwaitPollInterval, ct).ConfigureAwait(false);
+            await Task.Delay(AwaitPollInterval, Clock, ct).ConfigureAwait(false);
         }
     }
 
