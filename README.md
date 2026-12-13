@@ -166,15 +166,14 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
 
 ### Child workflows (on `main`, not released)
 
-> **Do not release `main` as it is.** A workflow that a 0.2.x executor started and that is still running when the new
-> version recovers it can replay wrongly: in 0.2.x neither a start in a body nor an awaited result took a function ID,
-> so after the upgrade every later step of that body is one function ID further (or more). A replay then either meets
-> a recorded step where it now starts a child (refused with `DbosUnexpectedStepException`: the workflow fails) or,
-> when the old run stopped before its next step, finds nothing there and **starts a second child** beside the one
-> 0.2.x started, before any mismatch is seen. The release waits for a compatibility gate for such rows. Until then,
-> the rule for an upgrade is: let every workflow whose body starts workflows or awaits a workflow's result finish (or
-> cancel it) before the new version runs. A version bump alone does not keep the new executors away from these rows:
-> rows written without an application version are claimed by every version.
+> **Upgrade note for work begun under 0.2.x.** In 0.2.x neither a start in a body nor an awaited result took a
+> function ID; now each takes one. A workflow that a 0.2.x executor started and that is still running when the new
+> version recovers it therefore finds every later step of its body one function ID further (or more). Its replay
+> either meets a recorded step where it now starts a child (refused with `DbosUnexpectedStepException`: the workflow
+> fails) or, when the old run stopped before its next step, finds nothing there and **starts a second child** beside
+> the one 0.2.x started. So before the upgrade, let every workflow whose body starts workflows or awaits a workflow's
+> result finish, or cancel it. A version bump alone does not keep the new executors away from these rows: rows written
+> without an application version are claimed by every version.
 
 `StartWorkflowAsync` called from a workflow body (not from a step) starts a **child** of that workflow:
 

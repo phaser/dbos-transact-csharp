@@ -336,3 +336,14 @@ Each entry follows this format:
   - **One encoder for the record**: the stored form is provisional, and only `RecordedWait` changes with the choice.
   - **The live transient is recovery control** only while the awaited row is PENDING under the token this process
     admitted it with; otherwise the flag is stale.
+
+### 2026-12-13 — Port Decision Capture (child workflows: no compatibility gate for 0.2.x rows)
+
+- **Source/Trigger**: The maintainer's decision on the limits of part 1 (#108): no upgrade gate for work begun under
+  0.2.x; an upgrade note instead.
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (DC-9: no gate; the README's upgrade note). `index.md` unchanged.
+- **Notes**:
+  - **An upgrade note, not a gate**: the README's "do not release" warning is replaced by a plain note: a 0.2.x
+    workflow whose body starts workflows or awaits a workflow's result should finish, or be cancelled, before the
+    upgrade.

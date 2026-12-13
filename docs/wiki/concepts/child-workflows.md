@@ -130,8 +130,9 @@ Start work from a workflow body that must happen exactly once per parent run and
 - **0.2.x rows (DC-9).** In 0.2.x a start took no function ID, so a parent recovered by the new version has its later
   steps shifted by one. With a recorded step at the slot the start is refused (typed mismatch); without one it starts
   a second child beside the 0.2.x one. Rows written without an application version are claimed by every version, so a
-  version bump alone does not protect them. `main` must not be released before a compatibility gate; tests replay rows
-  captured from a 0.2.4 executor (`tools/capture-0.2.x-child-rows`).
+  version bump alone does not protect them. No compatibility gate (the maintainer's choice, 2026-12-13): the README's
+  upgrade note asks to let such workflows finish, or cancel them, before the upgrade. Tests replay rows captured from
+  a 0.2.4 executor (`tools/capture-0.2.x-child-rows`).
 - **JSON serializer and `string[]`** (on main): `string[]` matches `object?[]` by array covariance, so
   `DbosJsonSerializer.Serialize` writes per-element envelopes that `Deserialize` cannot read back as a `string[]`.
 - **SQLite blocks the caller.** Microsoft.Data.Sqlite's `BEGIN IMMEDIATE` waits for the lock in the calling thread, so
