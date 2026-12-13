@@ -1899,10 +1899,13 @@ file static class ChildWorkflowScenarios
         var counters = new ChildCounters { Hold = hold };
         var clock = new ManualClock(DateTimeOffset.UtcNow);
         var started = Signal<string>();
+        var firstLive = Signal<Task<int>>();
         async Task<string> StartAndWait(ParentContext c, int n)
         {
             var child = await StartChild(c.Dbos, n);
             started.TrySetResult(child.WorkflowId);
+            if (child is WorkflowHandleTcs<int> running)
+                firstLive.TrySetResult(running.Live); // the first run's child, which runs in this process
             try
             {
                 return $"{child.WorkflowId}={await child.GetResultAsync()}";
@@ -1920,12 +1923,18 @@ file static class ChildWorkflowScenarios
         await counters.Entered(childId).WaitAsync(Wait);
 
         await admin.Dbos.CancelWorkflowAsync(childId);
-        await DriveAsync(clock, first.Task);
+        // Driven until the first run has stopped: a fault of the wait (a poll's or its insert's) ends the drive, and the
+        // stop rethrows it here.
+        await DriveAsync(clock, stopping);
         var parentId = await stopping;
         Assert.Equal($"{childId} cancelled", await first.Task);
 
         counters.Hold = null;
         hold.TrySetResult();
+        // The released child body ends in its stopped instance: joined, whatever its end, so none of its final writes
+        // meets the resume or the restart.
+        var released = await firstLive.Task.WaitAsync(Wait);
+        await Task.WhenAny(released).WaitAsync(Wait);
         await admin.Dbos.ResumeWorkflowAsync<int>(childId); // PENDING again: its executor's next launch runs it
         // Stopped before the restart: every live instance polls the internal queue that launch recovery returns the
         // parent and the child to, and the admin instance (same workflows, same version) would run its own parent body.
