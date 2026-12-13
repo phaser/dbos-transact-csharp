@@ -270,7 +270,7 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   refused. The call returns the child's durable value, coerced to the method's return type (`T` of `Task<T>` or
   `ValueTask<T>`; nothing for `void`, `Task` and `ValueTask`), or throws its error as a handle's wait does. It threw
   `NotSupportedException` before. In a step it throws `InvalidOperationException` (a step can run more than once);
-  outside a body, or through another instance, it still throws `NotSupportedException`. A `CancellationToken`
+  outside a body, or through another instance (also in a step), it still throws `NotSupportedException`. A `CancellationToken`
   argument of the call is the caller's only: it can end the call's start and wait, never the child. The child's
   inputs hold null for it, and its body gets `CancellationToken.None`, also when it is recovered. A `[Workflow]` method that
   returns `ValueTask` or `ValueTask<T>` now has its task awaited and its value recorded, in every start (before, the

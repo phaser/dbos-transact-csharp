@@ -249,6 +249,10 @@ file interface IChildTestSteps
     // A step whose body calls a [Workflow] method through the proxy: refused (#109, D1).
     [Step]
     Task<int> CallTheChildThroughTheProxyAsync(int value);
+
+    // A step whose body calls a [Workflow] method through another DBOS instance's proxy (ParentContext.OtherChildren).
+    [Step]
+    Task<int> CallAnotherInstancesChildAsync(int value);
 }
 
 file sealed class ParentContext
@@ -257,6 +261,7 @@ file sealed class ParentContext
     public IChildTestSteps Steps { get; set; } = null!;
     public IChildHost Children { get; set; } = null!;
     public IShapeHost Shapes { get; set; } = null!;
+    public IChildHost? OtherChildren { get; set; }
     public TaskCompletionSource StepEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource StepRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public Task<string>? Live { get; set; }
@@ -309,6 +314,9 @@ file sealed class ChildTestSteps(ParentContext context) : IChildTestSteps
         await context.Dbos.RetrieveWorkflow<int>(workflowId).GetResultAsync() + await context.Dbos.GetResultAsync<int>(workflowId);
 
     public Task<int> CallTheChildThroughTheProxyAsync(int value) => context.Children.ChildAsync(value);
+
+    public Task<int> CallAnotherInstancesChildAsync(int value) =>
+        (context.OtherChildren ?? throw new InvalidOperationException("No other instance's proxy is set.")).ChildAsync(value);
 }
 
 file interface IParentHost
@@ -2909,30 +2917,41 @@ file static class ChildWorkflowScenarios
         Assert.Empty(await ChildrenOf(process.Dbos, parent.WorkflowId));
     }
 
-    // P7: outside a body, and through another instance's proxy in a body, a proxy call still throws
-    // NotSupportedException (D2), and starts nothing.
+    // P7: outside a body, and through another instance's proxy in a body or in one of its steps, a proxy call still
+    // throws NotSupportedException (D2, D110-7), and starts nothing; only the step records its error.
     public static async Task AProxyCallOutsideABodyOrThroughAnotherInstanceIsUnchanged(ChildWorkflowDialect dialect)
     {
         var counters = new ChildCounters();
         await using var other = await LaunchAsync(dialect, NewExecutorId(), counters, (_, _) => Task.FromResult("unused"));
-        await using var process = await LaunchAsync(dialect, NewExecutorId(), counters, async (c, n) =>
+        static async Task<string> Refusal(Func<Task<int>> call)
         {
             try
             {
-                await other.Context.Children.ChildAsync(n);
+                await call();
                 return "no refusal";
             }
             catch (NotSupportedException)
             {
                 return "not supported";
             }
+            catch (Exception ex)
+            {
+                return ex.GetType().Name;
+            }
+        }
+        await using var process = await LaunchAsync(dialect, NewExecutorId(), counters, async (c, n) =>
+        {
+            c.OtherChildren = other.Context.Children;
+            var inTheBody = await Refusal(() => other.Context.Children.ChildAsync(n));
+            var inAStep = await Refusal(() => c.Steps.CallAnotherInstancesChildAsync(n));
+            return $"{inTheBody}|{inAStep}";
         });
 
         await Assert.ThrowsAsync<NotSupportedException>(() => process.Context.Children.ChildAsync(1));
         var parent = await StartParent(process.Dbos);
-        Assert.Equal("not supported", await parent.GetResultAsync().WaitAsync(Wait));
+        Assert.Equal("not supported|not supported", await parent.GetResultAsync().WaitAsync(Wait));
         Assert.Equal(0, counters.Total);
-        Assert.Empty(await OperationsOf(process.Dbos, parent.WorkflowId));
+        Assert.Equal([(0, nameof(IChildTestSteps.CallAnotherInstancesChildAsync), (string?)null)], await OperationsOf(process.Dbos, parent.WorkflowId));
     }
 
     // P8: a proxy call's CancellationToken is its caller's only (D110-5). Its child's inputs hold null in the token's

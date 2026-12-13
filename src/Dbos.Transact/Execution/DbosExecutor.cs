@@ -655,16 +655,17 @@ public sealed class DbosExecutor : IAsyncDisposable
         if (isStep)
             return await ExecuteStepAsync(target, method, args, ct).ConfigureAwait(false);
 
+        // Another instance's proxy, or no workflow at all: unchanged, also in a step of this instance's body.
         var context = DbosContextHolder.Get();
-        if (context is { IsInWorkflow: true, IsInStep: true })
-            throw new InvalidOperationException(
-                $"Cannot call workflow method '{method.Name}' from inside step {context.StepId} of workflow " +
-                $"{context.WorkflowId}: a step can run more than once, and each run would start another workflow. " +
-                "Move the call into the workflow body.");
         if (context is not { IsInWorkflow: true } || !ReferenceEquals(context.Executor, this))
             throw new NotSupportedException(
                 $"Calling [{nameof(WorkflowAttribute)}] methods directly through the proxy is not yet supported. " +
                 $"Use {nameof(StartWorkflowAsync)} to start a workflow.");
+        if (context.IsInStep)
+            throw new InvalidOperationException(
+                $"Cannot call workflow method '{method.Name}' from inside step {context.StepId} of workflow " +
+                $"{context.WorkflowId}: a step can run more than once, and each run would start another workflow. " +
+                "Move the call into the workflow body.");
 
         return await CallChildWorkflowAsync(target, instanceName, method, args, context, ct).ConfigureAwait(false);
     }
