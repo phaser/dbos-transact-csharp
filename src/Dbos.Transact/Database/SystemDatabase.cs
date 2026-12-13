@@ -267,6 +267,7 @@ public abstract class SystemDatabase : IAsyncDisposable
         ct.ThrowIfCancellationRequested();
         var recorded = await DbRetryAsync(
             c => WorkflowDao.ReadWaitRecordAsync(call.ParentWorkflowId, call.FunctionId, c), ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested(); // the caller's token first, also when it fired during the read
         await ThrowUnlessFencedAsync(call, recorded.ParentStatus, recorded.ParentOwnerXid, ct).ConfigureAwait(false);
         if (recorded.Found)
             return RecordedWait.Decode(call.ParentWorkflowId, call.FunctionId, call.AwaitedWorkflowId, recorded);
@@ -277,6 +278,7 @@ public abstract class SystemDatabase : IAsyncDisposable
             ct.ThrowIfCancellationRequested();
             var poll = await DbRetryAsync(
                 c => WorkflowDao.ReadWaitPollAsync(call.ParentWorkflowId, call.AwaitedWorkflowId, c), ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
             await ThrowUnlessFencedAsync(call, poll.ParentStatus, poll.ParentOwnerXid, ct).ConfigureAwait(false);
 
             var end = poll.ChildStatus is { } childStatus
@@ -306,6 +308,13 @@ public abstract class SystemDatabase : IAsyncDisposable
     private async Task ThrowUnlessFencedAsync(RecordedWaitCall call, string? parentStatus, string? parentOwnerXid, CancellationToken ct)
     {
         ThrowUnlessOwned(call, parentStatus, parentOwnerXid);
+        await ThrowAtDeadlineAsync(call, ct).ConfigureAwait(false);
+    }
+
+    // At or past the parent's deadline on Clock: cancels the parent under its token and throws
+    // DbosWorkflowCancelledException (or, when that cancel changed nothing, the end that a read of the parent gives).
+    private async Task ThrowAtDeadlineAsync(RecordedWaitCall call, CancellationToken ct)
+    {
         if (call.DeadlineEpochMs is not { } deadline || Clock.GetUtcNow().ToUnixTimeMilliseconds() < deadline)
             return;
 
@@ -331,7 +340,6 @@ public abstract class SystemDatabase : IAsyncDisposable
             throw new DbosWorkflowOwnershipLostException(call.ParentWorkflowId);
     }
 
-    // A parent without a token: cancelled while it is still PENDING.
     // Records the end at the wait's function ID, under the parent's fence. A write that inserted nothing (a lost reply
     // of this wait's own write, a racer, or the fence) reads the row there with the fence, and validates it.
     private async Task<WaitEnd> RecordAsync(RecordedWaitCall call, WaitEnd end, long startedAt, CancellationToken ct)
@@ -342,6 +350,9 @@ public abstract class SystemDatabase : IAsyncDisposable
         var record = RecordedWait.Encode(call.ParentWorkflowId, call.FunctionId, end);
         return await DbRetryAsync(async c =>
         {
+            // Each attempt, retries included: the caller's token, then the parent's deadline, just before the write.
+            ct.ThrowIfCancellationRequested();
+            await ThrowAtDeadlineAsync(call, c).ConfigureAwait(false);
             var inserted = await WorkflowDao.InsertWaitRecordAsync(
                 record, call.OwnerXid, startedAt, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), c).ConfigureAwait(false);
             if (WaitRecordAfterWrite is { } afterWrite)
@@ -350,6 +361,7 @@ public abstract class SystemDatabase : IAsyncDisposable
                 return end;
 
             var winner = await WorkflowDao.ReadWaitRecordAsync(call.ParentWorkflowId, call.FunctionId, c).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
             await ThrowUnlessFencedAsync(call, winner.ParentStatus, winner.ParentOwnerXid, c).ConfigureAwait(false);
             if (!winner.Found)
                 throw new DbosWorkflowOwnershipLostException(call.ParentWorkflowId);

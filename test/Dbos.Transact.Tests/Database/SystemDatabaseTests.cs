@@ -151,6 +151,55 @@ public sealed class SystemDatabaseTests
         Assert.Equal("token", dao.CancelledUnder);
     }
 
+    // D110-2: the caller's token is read again after each read: one that fired during the read of a recorded end wins
+    // over that end (the caller's token first, also on a replay).
+    [Fact]
+    public async Task AwaitRecordedEndAsync_ACancelDuringTheReadOfARecordedEndWinsOverIt()
+    {
+        using var caller = new CancellationTokenSource();
+        var dao = new EndingWorkflowDao { Recorded = true, DuringRecordRead = caller.Cancel };
+        var db = new TestSystemDatabase(dao);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => db.AwaitRecordedEndAsync(Call(deadline: null), caller.Token));
+    }
+
+    // D110-2: just before its write, the wait reads the caller's token again: one that fired after the poll records
+    // nothing.
+    [Fact]
+    public async Task AwaitRecordedEndAsync_ACancelJustBeforeTheWriteRecordsNothing()
+    {
+        using var caller = new CancellationTokenSource();
+        var dao = new EndingWorkflowDao();
+        var db = new TestSystemDatabase(dao) { WaitRecordBeforeWrite = (_, _) => caller.CancelAsync() };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => db.AwaitRecordedEndAsync(Call(deadline: null), caller.Token));
+        Assert.Equal(0, dao.InsertAttempts);
+    }
+
+    // D110-2: the parent's deadline is read at each write attempt: reached after the poll, or between a failed attempt
+    // and its retry, it cancels the parent under its token and records nothing.
+    [Theory]
+    [InlineData("before-the-write")]
+    [InlineData("before-the-retry")]
+    public async Task AwaitRecordedEndAsync_ADeadlineReachedBeforeAWriteAttemptCancelsTheParentAndRecordsNothing(string when)
+    {
+        var clock = new ManualClock();
+        var deadline = clock.GetUtcNow().ToUnixTimeMilliseconds() + 1000;
+        void PassTheDeadline() => clock.Advance(TimeSpan.FromMilliseconds(1000));
+        var dao = new EndingWorkflowDao();
+        var db = new TestSystemDatabase(dao) { Clock = clock };
+        if (when == "before-the-write")
+            db.WaitRecordBeforeWrite = (_, _) => { PassTheDeadline(); return Task.CompletedTask; };
+        else
+            dao.FailFirstInsert = PassTheDeadline;
+
+        var ex = await Assert.ThrowsAsync<DbosWorkflowCancelledException>(() => db.AwaitRecordedEndAsync(Call(deadline), CancellationToken.None));
+        Assert.Equal("parent", ex.WorkflowId);
+        Assert.Equal("token", dao.CancelledUnder);
+        Assert.Equal(when == "before-the-write" ? 0 : 1, dao.InsertAttempts);
+        Assert.Equal(0, dao.Inserted);
+    }
+
     private static RecordedWaitCall Call(long? deadline) => new(
         "parent", 0, "token", deadline, "child", DbosJsonSerializer.Instance, Live: null, AdmissionToken: null, MissingIsAnEnd: false);
 
@@ -185,6 +234,49 @@ public sealed class SystemDatabaseTests
         {
             Interlocked.Increment(ref _polls);
             return Task.FromResult(new WaitPollRead("PENDING", "token", "PENDING"));
+        }
+
+        public override Task<bool> CancelOwnedWorkflowAsync(string w, string x, CancellationToken ct = default)
+        {
+            CancelledUnder = x;
+            return Task.FromResult(true);
+        }
+    }
+
+    // A parent PENDING under "token" whose wait finds its child ended (SUCCESS), or its own end recorded already; each
+    // write attempt is counted, and the first can fail as a transient fault.
+    private sealed class EndingWorkflowDao() : FixedWorkflowDao(null)
+    {
+        private int _insertAttempts;
+        private int _inserted;
+        public bool Recorded { get; init; }
+        public Action? DuringRecordRead { get; init; }
+        public Action? FailFirstInsert { get; set; }
+        public int InsertAttempts => Volatile.Read(ref _insertAttempts);
+        public int Inserted => Volatile.Read(ref _inserted);
+        public string? CancelledUnder { get; private set; }
+
+        public override Task<WaitRecordRead> ReadWaitRecordAsync(string p, int f, CancellationToken ct = default)
+        {
+            DuringRecordRead?.Invoke();
+            if (!Recorded)
+                return Task.FromResult(new WaitRecordRead("PENDING", "token", false));
+            var end = RecordedWait.Encode(p, f, new WaitEnd(WaitEndKind.Success, "child", DbosJsonSerializer.Instance.Serialize(7), DbosJsonSerializer.Instance.Name));
+            return Task.FromResult(new WaitRecordRead("PENDING", "token", true, end.FunctionName, end.Output, end.Error, end.ChildWorkflowId, end.Serialization));
+        }
+
+        public override Task<WaitPollRead> ReadWaitPollAsync(string p, string c, CancellationToken ct = default) =>
+            Task.FromResult(new WaitPollRead("PENDING", "token", "SUCCESS", DbosJsonSerializer.Instance.Serialize(7), null, DbosJsonSerializer.Instance.Name));
+
+        public override Task<bool> InsertWaitRecordAsync(StepResult record, string ownerXid, long s, long e, CancellationToken ct = default)
+        {
+            if (Interlocked.Increment(ref _insertAttempts) == 1 && FailFirstInsert is { } fail)
+            {
+                fail();
+                throw new DbosWorkflowExecutionConflictException(record.WorkflowId) { IsTransient = true };
+            }
+            Interlocked.Increment(ref _inserted);
+            return Task.FromResult(true);
         }
 
         public override Task<bool> CancelOwnedWorkflowAsync(string w, string x, CancellationToken ct = default)
