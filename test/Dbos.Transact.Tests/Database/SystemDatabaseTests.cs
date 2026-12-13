@@ -200,6 +200,40 @@ public sealed class SystemDatabaseTests
         Assert.Equal(0, dao.Inserted);
     }
 
+    // D110-2: at the parent's deadline the caller's token still comes first: when it fired just before the deadline's
+    // cancel, during that cancel, or during the read after a cancel that changed nothing (here a read that finds the
+    // parent's token gone), the wait ends with the caller's cancellation, not the parent's end.
+    [Theory]
+    [InlineData("before-the-cancel")]
+    [InlineData("during-the-cancel")]
+    [InlineData("during-the-fallback-read")]
+    public async Task AwaitRecordedEndAsync_ACallerCancelledAroundTheDeadlinesCancelGetsItsOwnCancellation(string when)
+    {
+        using var caller = new CancellationTokenSource();
+        var dao = new DeadlineWorkflowDao(
+            read =>
+            {
+                if (read == 2 && when == "during-the-fallback-read")
+                {
+                    caller.Cancel();
+                    return new WaitRecordRead("PENDING", "a-later-attempt", false);
+                }
+                return new WaitRecordRead("PENDING", "token", false);
+            },
+            () =>
+            {
+                if (when == "during-the-cancel")
+                    caller.Cancel();
+                return when == "during-the-cancel";
+            });
+        var db = new TestSystemDatabase(dao);
+        if (when == "before-the-cancel")
+            db.WaitBeforeDeadlineCancel = _ => caller.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => db.AwaitRecordedEndAsync(Call(deadline: 1), caller.Token));
+        Assert.Equal(when == "before-the-cancel" ? 0 : 1, dao.Cancels);
+    }
+
     // D110-3: the live task's transient fault counts only from a poll begun after the task ended. Here it ends during
     // the first poll, whose snapshot still shows the row under this instance's admission token; the wait reads again at
     // once, finds the row claimed by a later attempt (the fault is stale), and waits for that attempt's end.
@@ -266,6 +300,24 @@ public sealed class SystemDatabaseTests
         {
             CancelledUnder = x;
             return Task.FromResult(true);
+        }
+    }
+
+    // A parent past its deadline (the call's): each read of the wait's record answers as `recordRead` says for its
+    // number (from 1), and the deadline's cancel under the parent's token as `cancel` says.
+    private sealed class DeadlineWorkflowDao(Func<int, WaitRecordRead> recordRead, Func<bool> cancel) : FixedWorkflowDao(null)
+    {
+        private int _recordReads;
+        private int _cancels;
+        public int Cancels => Volatile.Read(ref _cancels);
+
+        public override Task<WaitRecordRead> ReadWaitRecordAsync(string p, int f, CancellationToken ct = default) =>
+            Task.FromResult(recordRead(Interlocked.Increment(ref _recordReads)));
+
+        public override Task<bool> CancelOwnedWorkflowAsync(string w, string x, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref _cancels);
+            return Task.FromResult(cancel());
         }
     }
 

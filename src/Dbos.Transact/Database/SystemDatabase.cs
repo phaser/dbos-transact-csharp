@@ -325,13 +325,18 @@ public abstract class SystemDatabase : IAsyncDisposable
 
         if (WaitBeforeDeadlineCancel is { } beforeCancel)
             await beforeCancel(ct).ConfigureAwait(false);
+        // The caller's token first: before the cancel, and after each of its two round trips.
+        ct.ThrowIfCancellationRequested();
         // Only the parent's own attempt: a row claimed again since (another token) is not cancelled.
-        if (await CancelOwnedWorkflowAsync(call.ParentWorkflowId, call.OwnerXid, ct).ConfigureAwait(false))
+        var cancelled = await CancelOwnedWorkflowAsync(call.ParentWorkflowId, call.OwnerXid, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (cancelled)
             throw new DbosWorkflowCancelledException(call.ParentWorkflowId);
 
         // The cancel changed nothing: the parent was cancelled, or lost its token, just before it. Read which.
         var again = await DbRetryAsync(
             c => WorkflowDao.ReadWaitRecordAsync(call.ParentWorkflowId, call.FunctionId, c), ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
         ThrowUnlessOwned(call, again.ParentStatus, again.ParentOwnerXid);
         throw new DbosWorkflowCancelledException(call.ParentWorkflowId);
     }
