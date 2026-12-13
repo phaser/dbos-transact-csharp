@@ -75,11 +75,15 @@ wait and the proxy call; cancel cascades and the repair of stuck children come i
   `DbosClient`'s has none, and database equality is not enough, since a client can wrap the same `SystemDatabase`),
   or `Dbos.GetResultAsync(id)` of that instance, takes the next function ID M synchronously at the call
   (`DbosExecutor.TryAwaitRecorded`), so waits take their IDs in call order. It records the end at M as `DBOS.getResult`
-  with `child_workflow_id` = the awaited ID. Order at every read (the replay's read of M, each poll, the read of a
-  write's winner): the caller's token; the parent's fence (CANCELLED: `DbosWorkflowCancelledException`; not PENDING
-  under the body's token: `DbosWorkflowOwnershipLostException`); the parent's stored deadline on `Clock`
-  (`now >= deadline`: `CancelOwnedWorkflowAsync`, true gives Cancelled, false reads the fence again for the cause);
-  then the recorded or awaited row. None of these ends is recorded.
+  with `child_workflow_id` = the awaited ID. Only under the parent execution's owner token: a call without one is
+  refused (`ArgumentException`) before any read, and both insert DAOs refuse an empty token; the deadline's cancel is
+  always under that token. Order at every read (the replay's read of M, each poll, the read of a write's winner),
+  rechecked after the read returns: the caller's token; the parent's fence (CANCELLED:
+  `DbosWorkflowCancelledException`; not PENDING under the body's token: `DbosWorkflowOwnershipLostException`); the
+  parent's stored deadline on `Clock` (`now >= deadline`: `CancelOwnedWorkflowAsync`, true gives Cancelled, false
+  reads the fence again for the cause; the caller's token is read before that cancel and after each of its two round
+  trips); then the recorded or awaited row. Each insert attempt, retries included, reads the caller's token and the
+  deadline first. None of these ends is recorded.
 - **One statement per read.** The replay read joins the parent's row to the operation at M; each poll left-joins the
   parent's row to the awaited row (the fence is read when that row is gone); the insert is the step record's shape
   (PostgreSQL: a CTE that locks the parent `FOR NO KEY UPDATE` under the token, `ON CONFLICT DO NOTHING`; SQLite: one
@@ -89,12 +93,15 @@ wait and the proxy call; cancel cascades and the repair of stuck children come i
 - **Delays and the live task.** Each delay is `min(AwaitPollInterval, deadline - now)` on `Clock`. A live handle's
   task wakes the wait once; after it ended the wait runs on the clock alone. Its transient fault
   (`DbosWorkflowExecutionConflictException { IsTransient: true }`) is rethrown unrecorded only while the polled row is
-  PENDING under the handle's admission token (`WorkflowInitResult.OwnerXid`); a row claimed by a newer attempt makes
-  the flag stale, and the wait goes on to that attempt's end.
+  PENDING under the handle's admission token (`WorkflowInitResult.OwnerXid`), judged on a poll begun after the task
+  ended (a task that ended during a poll is polled again at once: that poll's snapshot may predate a newer claim); a
+  row claimed by a newer attempt makes the flag stale, and the wait goes on to that attempt's end.
 - **Ends** (`WaitEnd`, the one place where a row's end becomes what a wait gives; the direct wait uses it too):
   SUCCESS and ERROR as the row stores them, with the reader's serialization name frozen (the configured one for a
-  legacy NULL); ERROR without a payload, CANCELLED, dead-lettered and a missing row as a fixed JSON under the
-  serialization `dbos-wait-end`, which no configured serializer touches. A missing row ends only a recorded wait on a
+  legacy NULL); ERROR without a payload, CANCELLED, dead-lettered and a missing row as a fixed JSON with no
+  serialization name (NULL). Since an output or an error always names its reader, NULL marks only these ends, and a
+  custom serializer of any name is never taken for one (an earlier draft used the name `dbos-wait-end`, which a custom
+  serializer could carry). A missing row ends only a recorded wait on a
   child start's handle (`DbosNonExistentWorkflowException`); a retrieved handle and a wait by ID keep polling, as Java's
   `failIfMissing`.
 - **Kinds** (pair encoding, `RecordedWait`, the one encoder and decoder): a step is (any name, no child ID), a child
@@ -104,7 +111,11 @@ wait and the proxy call; cancel cascades and the repair of stuck children come i
 - **Proxy call** (`DbosExecutor.CallChildWorkflowAsync`). `DbosContext.ReserveFunctionIds(2)` (one `Interlocked.Add`):
   the start at N, the wait at N+1, which stays the call's when the start is refused. The value is coerced
   (`ArgumentCoercion`) to `T` of `Task<T>` / `ValueTask<T>`, none for `void` / `Task` / `ValueTask`. In a step:
-  `InvalidOperationException`; outside a body or through another instance: `NotSupportedException`, unchanged. The
+  `InvalidOperationException`; outside a body or through another instance: `NotSupportedException`, unchanged, also
+  in a step (the instance is checked first). The call's `CancellationToken` is the caller's: its slot in the child's
+  inputs is null, the child's body gets `CancellationToken.None` live (reflection's default for a null) and recovered
+  (`DecodeInputs` maps a null for a `CancellationToken` parameter to None, on every path); a plain start of such a
+  workflow still fails to serialize a token (#123). The
   interceptor wraps a non-generic `ValueTask`, and a workflow's `ValueTask` results are unwrapped (before, the task
   object itself was taken as the value).
 

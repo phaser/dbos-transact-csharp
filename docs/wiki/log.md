@@ -347,3 +347,20 @@ Each entry follows this format:
   - **An upgrade note, not a gate**: the README's "do not release" warning is replaced by a plain note: a 0.2.x
     workflow whose body starts workflows or awaits a workflow's result should finish, or be cancelled, before the
     upgrade.
+
+### 2026-12-13 — Port Decision Capture (child workflows, part 2: review of #110)
+
+- **Source/Trigger**: The review of #110 (the recorded wait and the proxy call).
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (the wait's owner token, the caller's token around reads, writes
+  and the deadline's cancel, the live transient's poll, the NULL-named ends, the proxy call's CancellationToken and
+  its order of refusals). `index.md` unchanged.
+- **Notes**:
+  - **Only under the owner token**: a recorded wait without its parent's owner token is refused before any read; the
+    deadline's cancel is always the owned one, never the broad cancel.
+  - **The caller's token first, everywhere**: after each read, before each insert attempt and around the deadline's
+    cancel.
+  - **A NULL serialization marks the ends without a payload**: no serializer name is reserved, so no custom serializer
+    is refused for its name.
+  - **A proxy call's CancellationToken is the caller's**: the child's inputs hold null for it and its body gets
+    `CancellationToken.None`, live and recovered. A plain start of such a workflow still fails (#123).
