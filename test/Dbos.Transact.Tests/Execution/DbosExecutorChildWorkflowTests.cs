@@ -1765,6 +1765,38 @@ file static class ChildWorkflowScenarios
         Assert.Equal(0, await CountAsync(dialect, "SELECT COUNT(*) FROM {T}operation_outputs WHERE workflow_uuid = @Id", ("Id", parentId)));
     }
 
+    // The stored form of a recorded wait (settled with the owner's choice), in the database: the row at the wait's ID
+    // is named DBOS.getResult, its child_workflow_id is the awaited workflow, and its output, error and serialization
+    // are the awaited row's own, as stored, for a value and for an error.
+    public static async Task AWaitsRecordStoresTheAwaitedRowsEndAsStored(ChildWorkflowDialect dialect)
+    {
+        var counters = new ChildCounters();
+        await using var process = await LaunchAsync(dialect, NewExecutorId(), counters, async (c, n) =>
+        {
+            var value = await c.Children.ChildAsync(n);
+            await Assert.ThrowsAnyAsync<Exception>(() => c.Children.ChildAsync(-n));
+            return $"{value}";
+        });
+
+        var parent = await StartParent(process.Dbos, 1);
+        Assert.Equal("10", await parent.GetResultAsync().WaitAsync(Wait));
+
+        async Task<string?> Column(string table, string key, string column, int? functionId = null) =>
+            (string?)await dialect.Scalar(
+                $"SELECT COALESCE({column}, '<null>') FROM {{T}}{table} WHERE workflow_uuid = @Id" +
+                (functionId is null ? "" : " AND function_id = @F"),
+                functionId is null ? [("Id", key)] : [("Id", key), ("F", functionId)]);
+        foreach (var (functionId, childId, kind) in new[] { (1, $"{parent.WorkflowId}-0", "output"), (3, $"{parent.WorkflowId}-2", "error") })
+        {
+            Assert.Equal(ChildNames.GetResult, await Column("operation_outputs", parent.WorkflowId, "function_name", functionId));
+            Assert.Equal(childId, await Column("operation_outputs", parent.WorkflowId, "child_workflow_id", functionId));
+            foreach (var column in new[] { "output", "error", "serialization" })
+                Assert.Equal(await Column("workflow_status", childId, column), await Column("operation_outputs", parent.WorkflowId, column, functionId));
+            Assert.NotEqual("<null>", await Column("operation_outputs", parent.WorkflowId, kind, functionId));
+            Assert.NotEqual("<null>", await Column("operation_outputs", parent.WorkflowId, "serialization", functionId));
+        }
+    }
+
     // ── D1: a start from a step is refused ────────────────────────────────────
 
     // A start from inside a step is refused (as Java): nothing is started or recorded for it, no function ID of the
@@ -3473,6 +3505,7 @@ public sealed class PostgresDbosExecutorChildWorkflowTests : IClassFixture<Postg
     [Fact] public Task AChildNamedLikeAWaitIsRefusedAgainOnTheReplay() => ChildWorkflowScenarios.AChildNamedLikeAWaitIsRefusedAgainOnTheReplay(_dialect);
     [Fact] public Task AWorkflowOrAStepNamedLikeAWaitRunsAsBeforeOutsideAChildStart() => ChildWorkflowScenarios.AWorkflowOrAStepNamedLikeAWaitRunsAsBeforeOutsideAChildStart(_dialect);
     [Fact] public Task TheDatabaseRefusesAChildStartNamedLikeAWait() => ChildWorkflowScenarios.TheDatabaseRefusesAChildStartNamedLikeAWait(_dialect);
+    [Fact] public Task AWaitsRecordStoresTheAwaitedRowsEndAsStored() => ChildWorkflowScenarios.AWaitsRecordStoresTheAwaitedRowsEndAsStored(_dialect);
     [Fact] public Task AStartBesideAHeldStepIsAChildStart() => ChildWorkflowScenarios.AStartBesideAHeldStepIsAChildStart(_dialect);
     [Fact] public Task AStartOutsideAWorkflowNamesNoParent() => ChildWorkflowScenarios.AStartOutsideAWorkflowNamesNoParent(_dialect);
     [Fact] public Task AStartThroughAnotherInstanceInABodyIsNotAChild() => ChildWorkflowScenarios.AStartThroughAnotherInstanceInABodyIsNotAChild(_dialect);
@@ -3615,6 +3648,7 @@ public sealed class SqliteDbosExecutorChildWorkflowTests : IAsyncLifetime, IDisp
     [Fact] public Task AChildNamedLikeAWaitIsRefusedAgainOnTheReplay() => ChildWorkflowScenarios.AChildNamedLikeAWaitIsRefusedAgainOnTheReplay(_dialect);
     [Fact] public Task AWorkflowOrAStepNamedLikeAWaitRunsAsBeforeOutsideAChildStart() => ChildWorkflowScenarios.AWorkflowOrAStepNamedLikeAWaitRunsAsBeforeOutsideAChildStart(_dialect);
     [Fact] public Task TheDatabaseRefusesAChildStartNamedLikeAWait() => ChildWorkflowScenarios.TheDatabaseRefusesAChildStartNamedLikeAWait(_dialect);
+    [Fact] public Task AWaitsRecordStoresTheAwaitedRowsEndAsStored() => ChildWorkflowScenarios.AWaitsRecordStoresTheAwaitedRowsEndAsStored(_dialect);
     [Fact] public Task AStartBesideAHeldStepIsAChildStart() => ChildWorkflowScenarios.AStartBesideAHeldStepIsAChildStart(_dialect);
     [Fact] public Task AStartOutsideAWorkflowNamesNoParent() => ChildWorkflowScenarios.AStartOutsideAWorkflowNamesNoParent(_dialect);
     [Fact] public Task AStartThroughAnotherInstanceInABodyIsNotAChild() => ChildWorkflowScenarios.AStartThroughAnotherInstanceInABodyIsNotAChild(_dialect);

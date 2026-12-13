@@ -4,8 +4,8 @@ using Dbos.Transact.Workflow.Internal;
 
 namespace Dbos.Transact.Tests.Workflow.Internal;
 
-// The one encoder and decoder of a recorded wait's row (issue #109). The stored shape is provisional, so these tests
-// pin only what a replay reads back, and which rows it refuses; not the stored form.
+// The one encoder and decoder of a recorded wait's row (issue #109): what a replay reads back, which rows it refuses,
+// and the stored form, settled with the owner's choice (the plain pair, the name reserved).
 public sealed class RecordedWaitTests
 {
     private static readonly Dictionary<string, WaitEnd> Ends = new()
@@ -34,6 +34,24 @@ public sealed class RecordedWaitTests
         Assert.Equal(("parent", 3, RecordedWait.FunctionName, "child"),
             (record.WorkflowId, record.StepId, record.FunctionName, record.ChildWorkflowId));
         Assert.Equal(end, RecordedWait.Decode("parent", 3, "child", RowOf(record)));
+    }
+
+    // The stored form of each end: the name DBOS.getResult and the awaited ID; an output or an error as stored, with
+    // the name of the serializer that reads it; every other end as a fixed JSON object in the error column, with no
+    // serialization name.
+    [Theory]
+    [InlineData("output", "\"out\"", null, "csharp_stj")]
+    [InlineData("null output", null, null, "portable_json")]
+    [InlineData("error", null, "err", "portable_json")]
+    [InlineData("error without payload", null, "{\"end\":\"error-without-payload\",\"workflowId\":\"child\"}", null)]
+    [InlineData("cancelled", null, "{\"end\":\"cancelled\",\"workflowId\":\"child\"}", null)]
+    [InlineData("dead-lettered", null, "{\"end\":\"dead-lettered\",\"workflowId\":\"child\"}", null)]
+    [InlineData("missing", null, "{\"end\":\"missing\",\"workflowId\":\"child\"}", null)]
+    public void EachEndIsStoredInItsFixedForm(string name, string? output, string? error, string? serialization)
+    {
+        var record = RecordedWait.Encode("parent", 3, Ends[name]);
+
+        Assert.Equal(new StepResult("parent", 3, "DBOS.getResult", output, error, "child", serialization), record);
     }
 
     [Fact]
