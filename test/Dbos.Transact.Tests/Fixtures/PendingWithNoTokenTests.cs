@@ -12,7 +12,8 @@ namespace Dbos.Transact.Tests.Fixtures;
 
 file static class PendingWithNoTokenScenarios
 {
-    // A started workflow, cancelled: the fixture makes it PENDING with no token, and refuses a row that is not CANCELLED.
+    // A started workflow, cancelled: the fixture makes it PENDING with no token. It refuses a row that is not CANCELLED,
+    // and a cancelled one with a queue.
     public static async Task ACancelledRowBecomesPendingWithNoTokenAndNoOtherRowChanges(
         SystemDatabase db, Func<string, Task> pendingWithNoToken)
     {
@@ -33,6 +34,12 @@ file static class PendingWithNoTokenScenarios
         Assert.Equal((WorkflowState.Pending, (string?)null), (claim!.Status, claim.OwnerXid));
         await Assert.ThrowsAsync<InvalidOperationException>(() => pendingWithNoToken(id)); // PENDING already
         await Assert.ThrowsAsync<InvalidOperationException>(() => pendingWithNoToken("no-such-workflow"));
+
+        var queued = $"pending-no-token-queued-{Guid.NewGuid():N}";
+        await db.InitWorkflowStatusAsync(row with { WorkflowId = queued, QueueName = "a-queue" }, maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
+        await db.CancelWorkflowsAsync([queued]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => pendingWithNoToken(queued));
+        Assert.Equal(WorkflowState.Cancelled, (await db.GetWorkflowStatusAsync(queued))!.Status);
     }
 }
 

@@ -1100,8 +1100,11 @@ file static class DbosExecutorTests
 
         var tenMinutes = TimeSpan.FromMinutes(10);
         var timedOnly = await CancelledAsync(tenMinutes, deadline: null);
+        await db.ResumeWorkflowsAsync([timedOnly], queueName: null);
+        Assert.Null((await StatusAsync(db, timedOnly)).Deadline); // the resume sets none
         var before = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        var timedToken = await ResumedAndClaimedAsync(timedOnly);
+        var timedToken = Guid.NewGuid().ToString();
+        Assert.Equal([timedOnly], await ClaimAsync(db, runner.Executor, internalQueue, timedToken));
         var after = DateTimeOffset.UtcNow;
         Assert.InRange((await StatusAsync(db, timedOnly)).Deadline!.Value, before + tenMinutes, after + tenMinutes);
         var run = await runner.Executor.ExecuteClaimedWorkflowAsync(timedOnly, timedToken, CancellationToken.None);
