@@ -273,7 +273,8 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
 - **The proxy call (changed).** A `[Workflow]` method called through its proxy in a body of the instance that
   registered it starts the workflow as a child at the next function ID N and waits for it, recorded at N+1. Both IDs
   are taken at once, so concurrent flows of the body never split them, and N+1 stays the call's even when the start is
-  refused. The call returns the child's durable value, coerced to the method's return type (`T` of `Task<T>` or
+  refused after them; a call refused before them (in a step, or of a workflow named `DBOS.getResult`) takes no ID.
+  The call returns the child's durable value, coerced to the method's return type (`T` of `Task<T>` or
   `ValueTask<T>`; nothing for `void`, `Task` and `ValueTask`), or throws its error as a handle's wait does. It threw
   `NotSupportedException` before. In a step it throws `InvalidOperationException` (a step can run more than once);
   outside a body, or through another instance (also in a step), it still throws `NotSupportedException`. A
@@ -304,7 +305,9 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   throws `InvalidOperationException` ("Workflow <id> cannot wait for its own result: its end comes only after this
   wait.") at once: no function ID is taken and nothing is recorded, and a replay meets the same refusal at the same
   point. Before, it waited until the body's deadline, which cancelled the body, or for ever without one. A wait in a
-  step is outside the recorded scope and not refused: it still lasts until the deadline, or for ever without one.
+  step is outside the recorded scope: it is neither refused nor recorded, and it does not see the body's deadline (it
+  polls with the caller's token only, or awaits the run of a start in this process), so a wait in a step for its own
+  result can hang, also past a deadline, until the caller's token cancels it or someone intervenes.
 - **Divergences from the other DBOS libraries.** Java and TypeScript can answer a wait from the live result; this port
   answers from the row only. TypeScript leaves out of the record only its own cancellation and suspension; this port
   also leaves out database faults. Python records after the wait and does not read its record on replay; this port's

@@ -107,14 +107,18 @@ wait and the proxy call; cancel cascades and the repair of stuck children come i
   a retrieved handle and a wait by ID keep polling, as Java's `failIfMissing`.
 - **Self-wait refused (the owner's choice).** `TryAwaitRecorded` refuses a wait whose target is the body's own ID
   (`InvalidOperationException`) before it takes a function ID; a replay meets the same refusal, so the IDs around it
-  stay. A wait in a step is outside the recorded scope and not refused (it lasts until the deadline). No other DBOS
-  library refuses it.
+  stay. A wait in a step is outside the recorded scope (`TryAwaitRecorded` excludes steps): it is neither refused nor
+  recorded, and its fallback polls with the caller's token only or awaits the live task, never checking the body's
+  deadline, so a self-wait in a step can hang, also past a finite deadline, until the caller's token cancels it or
+  someone intervenes. No other DBOS library refuses it.
 - **Kinds** (pair encoding, `RecordedWait`, the one encoder and decoder): a step is (any name, no child ID), a child
   start (its workflow name, a child ID), a wait (`DBOS.getResult`, a child ID). The step check, the start's replay
   and the wait's replay each refuse the other kinds with `DbosUnexpectedStepException`; the wait's replay also
   refuses a wait on another target (Java checks the name only).
 - **Proxy call** (`DbosExecutor.CallChildWorkflowAsync`). `DbosContext.ReserveFunctionIds(2)` (one `Interlocked.Add`):
-  the start at N, the wait at N+1, which stays the call's when the start is refused. The value is coerced
+  the start at N, the wait at N+1. A refusal of the start after the reservation leaves both IDs spent, so N+1 stays
+  the call's; the checks before it (no body or another instance, a step, an unregistered workflow, the reserved name
+  `DBOS.getResult`) spend no ID. The value is coerced
   (`ArgumentCoercion`) to `T` of `Task<T>` / `ValueTask<T>`, none for `void` / `Task` / `ValueTask`. In a step:
   `InvalidOperationException`; outside a body or through another instance: `NotSupportedException`, unchanged, also
   in a step (the instance is checked first). The call's `CancellationToken` is the caller's, the first parameter of

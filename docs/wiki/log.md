@@ -385,3 +385,6 @@ Each entry follows this format:
   - **A self-wait is refused** in a body (the recorded scope) before a function ID is taken, so its replay meets the
     same refusal; in a step it is neither recorded nor refused.
   - Neither refusal exists in the other DBOS libraries.
+  - **A wait in a step is not bounded by the body's deadline**: it is unrecorded and can hang until its caller's
+    token cancels it or someone intervenes. The proxy call's N+1 stays the call's only on a refusal after the
+    reservation; the checks before it spend no ID.
