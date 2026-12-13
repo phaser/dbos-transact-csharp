@@ -417,10 +417,11 @@ public sealed class SqliteWorkflowDao : WorkflowDao
         var parameters = new DynamicParameters();
         var placeholders = workflowIds.Select((id, i) => { parameters.Add($"w{i}", id); return $"@w{i}"; });
         parameters.Add("QueueName", queueName);
+        parameters.Add("InternalQueue", Constants.DbosInternalQueue);
         var sql = $"""
             UPDATE workflow_status
-            SET status = CASE WHEN queue_name IS NOT NULL THEN 'ENQUEUED' ELSE 'PENDING' END,
-                queue_name = COALESCE(@QueueName, queue_name),
+            SET status = 'ENQUEUED',
+                queue_name = COALESCE(@QueueName, queue_name, @InternalQueue),
                 updated_at = (CAST(strftime('%s', 'now') AS INTEGER) * 1000)
             WHERE workflow_uuid IN ({string.Join(',', placeholders)})
               AND status = 'CANCELLED'

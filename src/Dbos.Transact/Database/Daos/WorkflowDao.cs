@@ -341,6 +341,11 @@ public abstract class WorkflowDao
     /// </summary>
     public abstract Task CancelWorkflowsAsync(IReadOnlyList<string> workflowIds, CancellationToken ct = default);
 
+    /// <summary>
+    /// Returns the CANCELLED workflows to a queue as ENQUEUED, so a queue worker runs them: the queue named here, else
+    /// the workflow's own queue, else the internal queue (as Java's <c>resumeWorkflows</c>). A workflow that was started
+    /// directly has no queue, so it goes to the internal queue, which every launched instance serves (#125).
+    /// </summary>
     public abstract Task ResumeWorkflowsAsync(IReadOnlyList<string> workflowIds, string? queueName, CancellationToken ct = default);
 
     public abstract Task DeleteWorkflowsAsync(IReadOnlyList<string> workflowIds, bool deleteChildren, CancellationToken ct = default);

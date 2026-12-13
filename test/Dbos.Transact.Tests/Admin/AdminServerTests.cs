@@ -292,7 +292,8 @@ public sealed class AdminServerTests : IAsyncLifetime, IDisposable
         Assert.Equal(HttpStatusCode.NoContent, resp.StatusCode);
 
         var status = await _db.GetWorkflowStatusAsync(id);
-        Assert.Equal(WorkflowState.Pending, status!.Status);
+        Assert.Equal(WorkflowState.Enqueued, status!.Status);
+        Assert.Equal(Constants.DbosInternalQueue, status.QueueName);
     }
 
     [Fact]

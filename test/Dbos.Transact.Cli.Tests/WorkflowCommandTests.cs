@@ -141,7 +141,7 @@ public sealed class WorkflowCommandTests : IAsyncLifetime, IDisposable
     }
 
     [Fact]
-    public async Task Workflow_Resume_AfterCancel_TransitionsBackToPending()
+    public async Task Workflow_Resume_AfterCancel_EnqueuesOnTheInternalQueue()
     {
         var id = await SeedWorkflowAsync();
 
@@ -158,7 +158,8 @@ public sealed class WorkflowCommandTests : IAsyncLifetime, IDisposable
         await using var db = new SqliteSystemDatabase(_fixture.ConnectionString);
         var status = await db.GetWorkflowStatusAsync(id);
         Assert.NotNull(status);
-        // Non-queued workflows resume to PENDING so an executor can re-pick them.
-        Assert.Equal(WorkflowState.Pending, status!.Status);
+        // A workflow with no queue goes to the internal queue, which every launched instance serves (#125).
+        Assert.Equal(WorkflowState.Enqueued, status!.Status);
+        Assert.Equal(Constants.DbosInternalQueue, status.QueueName);
     }
 }
