@@ -57,6 +57,24 @@ public abstract class SystemDatabase : IAsyncDisposable
     /// </summary>
     internal Func<int, CancellationToken, Task>? ChildStartAfterInsert { get; set; }
 
+    /// <summary>
+    /// Test seam: runs before each write of a recorded wait, outside its transaction, with the wait's function ID
+    /// (issue #109; the recorded wait calls it).
+    /// </summary>
+    internal Func<int, CancellationToken, Task>? WaitRecordBeforeWrite { get; set; }
+
+    /// <summary>
+    /// Test seam: runs after a recorded wait's write committed, inside the retried operation: a retryable throw plays a
+    /// write whose reply was lost (issue #109; the recorded wait calls it).
+    /// </summary>
+    internal Func<CancellationToken, Task>? WaitRecordAfterWrite { get; set; }
+
+    /// <summary>
+    /// Test seam: runs when a recorded wait finds its parent past the parent's deadline, before it cancels the parent
+    /// (issue #109; the recorded wait calls it).
+    /// </summary>
+    internal Func<CancellationToken, Task>? WaitBeforeDeadlineCancel { get; set; }
+
     protected abstract WorkflowDao WorkflowDao { get; }
     protected abstract StepsDao StepsDao { get; }
     protected abstract QueuesDao QueuesDao { get; }

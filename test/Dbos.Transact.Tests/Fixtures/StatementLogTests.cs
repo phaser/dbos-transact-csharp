@@ -40,4 +40,17 @@ public sealed class StatementLogTests
         log.Clear();
         Assert.Empty(log.All);
     }
+
+    [Fact]
+    public void WithAConditionItKeepsOnlyTheTextsSentWhileItHolds()
+    {
+        var keep = false;
+        var log = new StatementLog { When = () => keep };
+
+        log.Add("SELECT 1");
+        keep = true;
+        log.Add("SELECT 2");
+
+        Assert.Equal(["SELECT 2"], log.All);
+    }
 }

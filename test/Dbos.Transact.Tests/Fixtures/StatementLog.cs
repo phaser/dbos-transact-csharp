@@ -23,7 +23,19 @@ public sealed class StatementLog
     /// </summary>
     public IReadOnlyList<string> Statements => [.. _texts.Where(IsDataStatement)];
 
-    public void Add(string text) => _texts.Enqueue(text);
+    /// <summary>
+    /// When set, only texts sent while it returns true are kept: a test that counts one workflow's statements keeps
+    /// those sent in that workflow's flow (<c>DbosContextHolder.Get()?.WorkflowId</c>), not a queue's or a child's.
+    /// It is read on the thread that sends the text: both drivers log in the sending flow.
+    /// </summary>
+    public Func<bool>? When { get; set; }
+
+    public void Add(string text)
+    {
+        if (When is { } when && !when())
+            return;
+        _texts.Enqueue(text);
+    }
 
     public void Clear() => _texts.Clear();
 
