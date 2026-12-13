@@ -187,12 +187,24 @@ public sealed class DbosExecutor : IAsyncDisposable
             && DbosContextHolder.Get() is { IsInWorkflow: true, IsInStep: false } context
             && ReferenceEquals(context.Executor, this))
         {
+            if (RefusedAsAChild(workflow, context) is { } refusal)
+                return Task.FromException<WorkflowHandle<T>>(refusal);
             var functionId = context.GetAndIncrementFunctionId();
             return StartChildWorkflowAsync<T>(workflow, args, options, context, functionId, ct);
         }
 
         return StartWorkflowCoreAsync<T>(workflow, args, options, parent, isDequeuedRequest, isRecoveryRequest: false, ct);
     }
+
+    // A child start of a workflow named exactly like a recorded wait is refused before any function ID is taken (the
+    // owner's choice): the name is reserved for the record of a wait, whose kind is its name with an awaited ID. A
+    // replay meets the same refusal at the same point. Outside a child start such a workflow runs as any other.
+    private static InvalidOperationException? RefusedAsAChild(RegisteredWorkflow workflow, DbosContext context) =>
+        string.Equals(workflow.WorkflowName, RecordedWait.FunctionName, StringComparison.Ordinal)
+            ? new InvalidOperationException(
+                $"Workflow '{workflow.WorkflowName}' cannot be started as a child of workflow {context.WorkflowId}: the " +
+                "name is reserved for the record of a wait. Start it outside a workflow body, or rename it.")
+            : null;
 
     // A start in a body: see StartWorkflowAsync. The owner token is made here, before the first write, and every retry
     // of the start reuses it, so a retry after a lost acknowledgement knows the committed child as its own and runs it
@@ -245,7 +257,7 @@ public sealed class DbosExecutor : IAsyncDisposable
                 result.ChildWorkflowId);
 
         if (!result.ShouldExecuteOnThisExecutor)
-            return new WorkflowHandleDbPoll<T>(_db, _serializer, result.ChildWorkflowId);
+            return new WorkflowHandleDbPoll<T>(_db, _serializer, result.ChildWorkflowId) { Issuer = this, FromChildStart = true };
 
         // The body's context is the one a queued or recovered child gets from its claim: no public Parent, Timeout or
         // Deadline; the stored deadline (DeadlineEpochMs) is its children's, as on every path.
@@ -254,7 +266,7 @@ public sealed class DbosExecutor : IAsyncDisposable
             OwnerXid = result.OwnerXid,
         };
         return await RunAdmittedWorkflowAsync<T>(
-            workflow, args, result.ChildWorkflowId, parent: null, timeout: null, deadline: null, admitted)
+            workflow, args, result.ChildWorkflowId, parent: null, timeout: null, deadline: null, admitted, fromChildStart: true)
             .ConfigureAwait(false);
     }
 
@@ -346,12 +358,12 @@ public sealed class DbosExecutor : IAsyncDisposable
 
         // Queued workflows wait for the QueueService to dequeue them; don't run the body here.
         if (opts.QueueName is not null)
-            return new WorkflowHandleDbPoll<T>(_db, _serializer, workflowId);
+            return new WorkflowHandleDbPoll<T>(_db, _serializer, workflowId) { Issuer = this };
 
         // Only a PENDING workflow runs. One that was cancelled, failed or finished between its claim and here is left
         // as it is, not run and not overwritten.
         if (!initResult.ShouldExecuteOnThisExecutor || initResult.Status != WorkflowState.Pending)
-            return new WorkflowHandleDbPoll<T>(_db, _serializer, workflowId);
+            return new WorkflowHandleDbPoll<T>(_db, _serializer, workflowId) { Issuer = this };
 
         return await RunAdmittedWorkflowAsync<T>(workflow, args, workflowId, parent, timeout, opts.Deadline, initResult)
             .ConfigureAwait(false);
@@ -420,7 +432,8 @@ public sealed class DbosExecutor : IAsyncDisposable
         WorkflowInfo? parent,
         TimeSpan? timeout,
         DateTimeOffset? deadline,
-        WorkflowInitResult initResult)
+        WorkflowInitResult initResult,
+        bool fromChildStart = false)
     {
         // Never this executor's own in place of a serialization it does not know: nothing is written in a format other
         // than the row's. (A claimed start checks it before it starts, and a flagged public start before its init, so
@@ -436,7 +449,7 @@ public sealed class DbosExecutor : IAsyncDisposable
                 await _db.CancelOwnedWorkflowAsync(workflowId, initResult.OwnerXid, CancellationToken.None).ConfigureAwait(false);
             else
                 await _db.CancelWorkflowsAsync([workflowId], CancellationToken.None).ConfigureAwait(false);
-            return new WorkflowHandleDbPoll<T>(_db, _serializer, workflowId);
+            return new WorkflowHandleDbPoll<T>(_db, _serializer, workflowId) { Issuer = this, FromChildStart = fromChildStart };
         }
 
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -492,8 +505,50 @@ public sealed class DbosExecutor : IAsyncDisposable
             }
         }, CancellationToken.None);
 
-        return new WorkflowHandleTcs<T>(workflowId, tcs, _db);
+        return new WorkflowHandleTcs<T>(workflowId, tcs, _db)
+        {
+            Issuer = this,
+            AdmissionToken = initResult.OwnerXid,
+            FromChildStart = fromChildStart,
+        };
     }
+
+    /// <summary>
+    /// A recorded wait (issue #109) when the ambient context is a body that this executor runs, not a step: it takes the
+    /// body's next function ID now, synchronously, and gives the awaited workflow's durable end (see
+    /// <see cref="SystemDatabase.AwaitRecordedEndAsync" />). Null elsewhere: the caller waits as before.
+    /// </summary>
+    internal Task<T>? TryAwaitRecorded<T>(
+        string workflowId, Task? live, string? admissionToken, bool missingIsAnEnd, CancellationToken ct)
+    {
+        if (DbosContextHolder.Get() is not { IsInWorkflow: true, IsInStep: false } context
+            || !ReferenceEquals(context.Executor, this))
+            return null;
+        // A body's own end comes only after this wait: refused before anything is taken or recorded (the owner's
+        // choice), where it would otherwise wait until the body's deadline, or for ever without one. A replay meets the
+        // same refusal at the same point, so the IDs around it stay the same.
+        if (string.Equals(workflowId, context.WorkflowId, StringComparison.Ordinal))
+            return Task.FromException<T>(new InvalidOperationException(
+                $"Workflow {workflowId} cannot wait for its own result: its end comes only after this wait."));
+        var functionId = context.GetAndIncrementFunctionId();
+        return AwaitRecordedAsync<T>(context, functionId, workflowId, live, admissionToken, missingIsAnEnd, ct);
+    }
+
+    private async Task<T> AwaitRecordedAsync<T>(
+        DbosContext context, int functionId, string workflowId, Task? live, string? admissionToken, bool missingIsAnEnd,
+        CancellationToken ct)
+    {
+        var end = await AwaitRecordedEndAsync(context, functionId, workflowId, live, admissionToken, missingIsAnEnd, ct)
+            .ConfigureAwait(false);
+        return end.Give<T>(_serializer);
+    }
+
+    private Task<WaitEnd> AwaitRecordedEndAsync(
+        DbosContext context, int functionId, string workflowId, Task? live, string? admissionToken, bool missingIsAnEnd,
+        CancellationToken ct) =>
+        _db.AwaitRecordedEndAsync(new RecordedWaitCall(
+            context.WorkflowId!, functionId, context.OwnerXid ?? string.Empty, context.DeadlineEpochMs, workflowId, _serializer, live,
+            admissionToken, missingIsAnEnd), ct);
 
     /// <summary>
     /// Loads a previously-enqueued or crashed workflow from the database by ID and re-executes it.
@@ -564,6 +619,14 @@ public sealed class DbosExecutor : IAsyncDisposable
             _ => throw new DbosWorkflowInputsException(
                 workflowId, serialization, $"they decode to {decoded?.GetType().Name ?? "null"}, not an argument array"),
         };
+        // A null where the method takes a CancellationToken is CancellationToken.None: what a proxy call stores for the
+        // token, which never reaches its child (WithoutCancellationTokens).
+        var parameters = workflow.WorkflowMethod.GetParameters();
+        for (var i = 0; i < parameters.Length && i < args.Length; i++)
+        {
+            if (args[i] is null && parameters[i].ParameterType == typeof(CancellationToken))
+                args[i] = CancellationToken.None;
+        }
         try
         {
             return ArgumentCoercion.Coerce(args, workflow.WorkflowMethod);
@@ -610,10 +673,64 @@ public sealed class DbosExecutor : IAsyncDisposable
         if (isStep)
             return await ExecuteStepAsync(target, method, args, ct).ConfigureAwait(false);
 
-        // [Workflow] call via proxy — child-workflow support (future wave)
-        throw new NotSupportedException(
-            $"Calling [{nameof(WorkflowAttribute)}] methods directly through the proxy is not yet supported. " +
-            $"Use {nameof(StartWorkflowAsync)} to start a workflow.");
+        // Another instance's proxy, or no workflow at all: unchanged, also in a step of this instance's body.
+        var context = DbosContextHolder.Get();
+        if (context is not { IsInWorkflow: true } || !ReferenceEquals(context.Executor, this))
+            throw new NotSupportedException(
+                $"Calling [{nameof(WorkflowAttribute)}] methods directly through the proxy is not yet supported. " +
+                $"Use {nameof(StartWorkflowAsync)} to start a workflow.");
+        if (context.IsInStep)
+            throw new InvalidOperationException(
+                $"Cannot call workflow method '{method.Name}' from inside step {context.StepId} of workflow " +
+                $"{context.WorkflowId}: a step can run more than once, and each run would start another workflow. " +
+                "Move the call into the workflow body.");
+
+        return await CallChildWorkflowAsync(target, instanceName, method, args, context, ct).ConfigureAwait(false);
+    }
+
+    // A [Workflow] method called through the proxy in a body that this executor runs (issue #109): a child start at N
+    // and a recorded wait at N+1, both taken now with one atomic add, so no other flow of the body takes an ID between
+    // them; N+1 stays the call's even when the start is refused. The child's durable value, coerced to what the method
+    // gives its caller (nothing for void, Task and ValueTask).
+    private async Task<object?> CallChildWorkflowAsync(
+        object target, string? instanceName, MethodInfo method, object?[] args, DbosContext context, CancellationToken ct)
+    {
+        var attribute = method.GetCustomAttribute<WorkflowAttribute>(inherit: true)!;
+        var name = WorkflowRegistry.GetWorkflowName(attribute, method);
+        var className = WorkflowRegistry.GetWorkflowClassName(target);
+        var workflow = GetRegisteredWorkflow(name, className, instanceName)
+            ?? throw new InvalidOperationException(
+                $"Workflow '{name}' (class={className}, instance={instanceName}) is not registered.");
+
+        if (RefusedAsAChild(workflow, context) is { } refusal)
+            throw refusal;
+        var functionId = context.ReserveFunctionIds(2);
+        var handle = await StartChildWorkflowAsync<object?>(workflow, WithoutCancellationTokens(method, args), options: null, context, functionId, ct)
+            .ConfigureAwait(false);
+        var (live, admissionToken) = handle is WorkflowHandleTcs<object?> running
+            ? (running.Live, running.AdmissionToken)
+            : (null, null);
+        var end = await AwaitRecordedEndAsync(context, functionId + 1, handle.WorkflowId, live, admissionToken, missingIsAnEnd: true, ct)
+            .ConfigureAwait(false);
+        var resultType = StepResultType(method);
+        var value = end.Give(resultType ?? typeof(object), _serializer);
+        return resultType is null ? null : value;
+    }
+
+    // A proxy call's arguments as its child gets them (issue #109): the call's CancellationToken is its caller's, for the
+    // call's own start and wait, and never the child's. The child's inputs hold null in its slot (no serializer takes a
+    // token), and its body gets CancellationToken.None: live, as reflection passes a null for a value type, and when it
+    // is claimed again, through DecodeInputs.
+    private static object?[] WithoutCancellationTokens(MethodInfo method, object?[] args)
+    {
+        var parameters = method.GetParameters();
+        var durable = (object?[])args.Clone();
+        for (var i = 0; i < parameters.Length && i < durable.Length; i++)
+        {
+            if (parameters[i].ParameterType == typeof(CancellationToken))
+                durable[i] = null;
+        }
+        return durable;
     }
 
     // ── Step execution ────────────────────────────────────────────────────────
@@ -729,8 +846,8 @@ public sealed class DbosExecutor : IAsyncDisposable
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    // What a step method gives its caller: T of Task<T> or ValueTask<T>, the return type of a synchronous step, or null
-    // for a step that gives nothing.
+    // What a step or workflow method gives its caller: T of Task<T> or ValueTask<T>, the return type of a synchronous
+    // method, or null for a method that gives nothing.
     private static Type? StepResultType(MethodInfo method)
     {
         var returnType = method.ReturnType;
@@ -766,6 +883,16 @@ public sealed class DbosExecutor : IAsyncDisposable
             }
             return null;
         }
+
+        // A ValueTask or ValueTask<T> (issue #109: a proxy call gives T of ValueTask<T>, and nothing for ValueTask).
+        if (value is ValueTask valueTask)
+        {
+            await valueTask.ConfigureAwait(false);
+            return null;
+        }
+        var valueType = value.GetType();
+        if (valueType.IsGenericType && valueType.GetGenericTypeDefinition() == typeof(ValueTask<>))
+            return await UnwrapTaskAsync(valueType.GetMethod(nameof(ValueTask<object>.AsTask))!.Invoke(value, null)).ConfigureAwait(false);
 
         return value;
     }

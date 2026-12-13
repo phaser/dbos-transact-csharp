@@ -710,4 +710,109 @@ public sealed class SqliteWorkflowDao : WorkflowDao
             NowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
         }, cancellationToken: ct)).ConfigureAwait(false);
     }
+
+    public override async Task<WaitRecordRead> ReadWaitRecordAsync(string parentWorkflowId, int functionId, CancellationToken ct = default)
+    {
+        var sql = $"""
+            SELECT p.status            AS ParentStatus,
+                   p.owner_xid         AS ParentOwnerXid,
+                   o.function_id       AS FunctionId,
+                   o.function_name     AS FunctionName,
+                   o.output            AS Output,
+                   o.error             AS Error,
+                   o.child_workflow_id AS ChildWorkflowId,
+                   o.serialization     AS Serialization
+            FROM workflow_status p
+            LEFT JOIN operation_outputs o ON o.workflow_uuid = p.workflow_uuid AND o.function_id = @FunctionId
+            WHERE p.workflow_uuid = @ParentId
+            """;
+        await using var connection = _connectionFactory();
+        await connection.OpenAsync(ct);
+        var row = await connection.QuerySingleOrDefaultAsync<WaitRecordRow>(new CommandDefinition(sql,
+            new { ParentId = parentWorkflowId, FunctionId = functionId }, cancellationToken: ct));
+        return row is null
+            ? new WaitRecordRead(null, null, false)
+            : new WaitRecordRead(row.ParentStatus, row.ParentOwnerXid, row.FunctionId is not null,
+                row.FunctionName, row.Output, row.Error, row.ChildWorkflowId, row.Serialization);
+    }
+
+    public override async Task<WaitPollRead> ReadWaitPollAsync(string parentWorkflowId, string awaitedWorkflowId, CancellationToken ct = default)
+    {
+        var sql = $"""
+            SELECT p.status        AS ParentStatus,
+                   p.owner_xid     AS ParentOwnerXid,
+                   c.status        AS ChildStatus,
+                   c.output        AS ChildOutput,
+                   c.error         AS ChildError,
+                   c.serialization AS ChildSerialization,
+                   c.owner_xid     AS ChildOwnerXid
+            FROM workflow_status p
+            LEFT JOIN workflow_status c ON c.workflow_uuid = @ChildId
+            WHERE p.workflow_uuid = @ParentId
+            """;
+        await using var connection = _connectionFactory();
+        await connection.OpenAsync(ct);
+        var row = await connection.QuerySingleOrDefaultAsync<WaitPollRow>(new CommandDefinition(sql,
+            new { ParentId = parentWorkflowId, ChildId = awaitedWorkflowId }, cancellationToken: ct));
+        return row is null
+            ? new WaitPollRead(null, null)
+            : new WaitPollRead(row.ParentStatus, row.ParentOwnerXid, row.ChildStatus, row.ChildOutput, row.ChildError,
+                row.ChildSerialization, row.ChildOwnerXid);
+    }
+
+    public override async Task<bool> InsertWaitRecordAsync(
+        StepResult record, string ownerXid, long startedAtEpochMs, long completedAtEpochMs, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        ArgumentException.ThrowIfNullOrEmpty(ownerXid);
+        // One statement, so the fence and the insert cannot be split by another writer (SQLite has one writer at a time).
+        var sql = $"""
+            INSERT INTO operation_outputs
+                (workflow_uuid, function_id, function_name, output, error, child_workflow_id, started_at_epoch_ms, completed_at_epoch_ms, serialization)
+            SELECT
+                @WorkflowId, @FunctionId, @FunctionName, @Output, @Error, @ChildWorkflowId, @StartedAt, @CompletedAt, @Serialization
+            WHERE EXISTS (
+                SELECT 1 FROM workflow_status
+                WHERE workflow_uuid = @WorkflowId AND status = 'PENDING' AND owner_xid = @OwnerXid)
+            ON CONFLICT (workflow_uuid, function_id) DO NOTHING
+            """;
+        await using var connection = _connectionFactory();
+        await connection.OpenAsync(ct);
+        return await connection.ExecuteAsync(new CommandDefinition(sql, new
+        {
+            WorkflowId = record.WorkflowId,
+            FunctionId = record.StepId,
+            FunctionName = record.FunctionName,
+            Output = record.Output,
+            Error = record.Error,
+            ChildWorkflowId = record.ChildWorkflowId,
+            StartedAt = startedAtEpochMs,
+            CompletedAt = completedAtEpochMs,
+            Serialization = record.Serialization,
+            OwnerXid = ownerXid,
+        }, cancellationToken: ct)) > 0;
+    }
+
+    private sealed class WaitRecordRow
+    {
+        public string? ParentStatus { get; set; }
+        public string? ParentOwnerXid { get; set; }
+        public int? FunctionId { get; set; }
+        public string? FunctionName { get; set; }
+        public string? Output { get; set; }
+        public string? Error { get; set; }
+        public string? ChildWorkflowId { get; set; }
+        public string? Serialization { get; set; }
+    }
+
+    private sealed class WaitPollRow
+    {
+        public string? ParentStatus { get; set; }
+        public string? ParentOwnerXid { get; set; }
+        public string? ChildStatus { get; set; }
+        public string? ChildOutput { get; set; }
+        public string? ChildError { get; set; }
+        public string? ChildSerialization { get; set; }
+        public string? ChildOwnerXid { get; set; }
+    }
 }

@@ -19,7 +19,13 @@ public abstract class SystemDatabase : IAsyncDisposable
     private const long BaseRetryDelayMs = 100;
 
     // Polling interval for AwaitWorkflowResultAsync — matches Java's getResultPollingIntervalMs.
-    private static readonly TimeSpan AwaitPollInterval = TimeSpan.FromMilliseconds(1000);
+    internal static readonly TimeSpan AwaitPollInterval = TimeSpan.FromMilliseconds(1000);
+
+    /// <summary>
+    /// The clock that the wait for a workflow's result waits on between its reads (<see cref="AwaitPollInterval" />).
+    /// The system clock; a test sets a clock it moves itself, so no wait test sleeps.
+    /// </summary>
+    internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
     /// <summary>
     /// Test seam: runs once per child start, before its first transaction (its function ID is taken, nothing is read or
@@ -50,6 +56,24 @@ public abstract class SystemDatabase : IAsyncDisposable
     /// tell what kept it out (with the attempt's number, from 1).
     /// </summary>
     internal Func<int, CancellationToken, Task>? ChildStartAfterInsert { get; set; }
+
+    /// <summary>
+    /// Test seam: runs before each write of a recorded wait, outside its transaction, with the wait's function ID
+    /// (issue #109; the recorded wait calls it).
+    /// </summary>
+    internal Func<int, CancellationToken, Task>? WaitRecordBeforeWrite { get; set; }
+
+    /// <summary>
+    /// Test seam: runs after a recorded wait's write committed, inside the retried operation: a retryable throw plays a
+    /// write whose reply was lost (issue #109; the recorded wait calls it).
+    /// </summary>
+    internal Func<CancellationToken, Task>? WaitRecordAfterWrite { get; set; }
+
+    /// <summary>
+    /// Test seam: runs when a recorded wait finds its parent past the parent's deadline, before it cancels the parent
+    /// (issue #109; the recorded wait calls it).
+    /// </summary>
+    internal Func<CancellationToken, Task>? WaitBeforeDeadlineCancel { get; set; }
 
     protected abstract WorkflowDao WorkflowDao { get; }
     protected abstract StepsDao StepsDao { get; }
@@ -208,37 +232,176 @@ public abstract class SystemDatabase : IAsyncDisposable
             ct.ThrowIfCancellationRequested();
 
             var status = await GetWorkflowStatusAsync(workflowId, ct).ConfigureAwait(false);
+            var end = status?.Status is { } state
+                ? WaitEnd.FromRow(workflowId, state.ToDbString(), status.Output as string,
+                    status.Error?.SerializedError, status.Serialization, serializer)
+                : null;
+            if (end is not null)
+                return end.Give<T>(serializer);
 
-            if (status is not null)
-            {
-                switch (status.Status)
-                {
-                    case WorkflowState.Success:
-                        return (T)ArgumentCoercion.CoerceValue(ReaderOf(workflowId, status, serializer).Deserialize(status.Output as string), typeof(T))!;
-
-                    case WorkflowState.Error:
-                        var ex = ReaderOf(workflowId, status, serializer).DeserializeException(status.Error?.SerializedError);
-                        throw ex ?? new InvalidOperationException($"Workflow {workflowId} failed with no error payload.");
-
-                    case WorkflowState.Cancelled:
-                        throw new DbosAwaitedWorkflowCancelledException(workflowId);
-
-                    case WorkflowState.MaxRecoveryAttemptsExceeded:
-                        // The row does not store the limit, and its attempt count does not give it back (a claim that a
-                        // recovery took back before its start check counted one more), so the limit is unknown here.
-                        throw new DbosMaxRecoveryAttemptsExceededException(workflowId);
-                }
-            }
-
-            await Task.Delay(AwaitPollInterval, ct).ConfigureAwait(false);
+            await Task.Delay(AwaitPollInterval, Clock, ct).ConfigureAwait(false);
         }
     }
 
-    // The serializer that wrote the row's output or error, which is not the caller's for a portable row. Never the
-    // caller's in place of one it does not know: its decoder would read another format.
-    private static IDbosSerializer ReaderOf(string workflowId, WorkflowStatus status, IDbosSerializer serializer) =>
-        DbosSerializers.Named(status.Serialization, serializer)
-        ?? throw new DbosUnknownSerializationException(workflowId, status.Serialization!);
+    /// <summary>
+    /// A recorded wait in a workflow body (issue #109): the end of the awaited workflow, recorded at the body's function
+    /// ID, or the end recorded there by an earlier execution. In this order, at the replay's read, at each poll and at
+    /// the read of a write's winner: the caller's token; the parent's fence (CANCELLED throws
+    /// <see cref="DbosWorkflowCancelledException" />, a parent no longer PENDING under the body's token
+    /// <see cref="DbosWorkflowOwnershipLostException" />) and its stored deadline on <see cref="Clock" /> (at it, the
+    /// parent is cancelled while it holds its token: <see cref="DbosWorkflowCancelledException" />; when that cancel
+    /// changes nothing, the fence read again gives the end); then the recorded or the awaited row. None of these ends is
+    /// recorded, nor a database fault past the retries, nor the live transient (see <see cref="RecordedWaitCall.Live" />).
+    /// A recorded operation that is not a wait on the same workflow throws
+    /// <see cref="DbosUnexpectedStepException" />. Each delay is the poll interval, cut to the time left before the
+    /// deadline; the live task wakes the wait once.
+    /// </summary>
+    internal async Task<WaitEnd> AwaitRecordedEndAsync(RecordedWaitCall call, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(call);
+        if (string.IsNullOrEmpty(call.OwnerXid))
+            throw new ArgumentException(
+                $"A wait of workflow {call.ParentWorkflowId} is recorded only by the execution that owns it: the parent's owner token is missing.",
+                nameof(call));
+        var startedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        ct.ThrowIfCancellationRequested();
+        var recorded = await DbRetryAsync(
+            c => WorkflowDao.ReadWaitRecordAsync(call.ParentWorkflowId, call.FunctionId, c), ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested(); // the caller's token first, also when it fired during the read
+        await ThrowUnlessFencedAsync(call, recorded.ParentStatus, recorded.ParentOwnerXid, ct).ConfigureAwait(false);
+        if (recorded.Found)
+            return RecordedWait.Decode(call.ParentWorkflowId, call.FunctionId, call.AwaitedWorkflowId, recorded);
+
+        var wake = call.Live;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var wakeEndedBeforePoll = wake is { IsCompleted: true };
+            var poll = await DbRetryAsync(
+                c => WorkflowDao.ReadWaitPollAsync(call.ParentWorkflowId, call.AwaitedWorkflowId, c), ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            await ThrowUnlessFencedAsync(call, poll.ParentStatus, poll.ParentOwnerXid, ct).ConfigureAwait(false);
+
+            var end = poll.ChildStatus is { } childStatus
+                ? WaitEnd.FromRow(call.AwaitedWorkflowId, childStatus, poll.ChildOutput, poll.ChildError,
+                    poll.ChildSerialization, call.Serializer)
+                : call.MissingIsAnEnd ? new WaitEnd(WaitEndKind.Missing, call.AwaitedWorkflowId) : null;
+            if (end is not null)
+                return await RecordAsync(call, end, startedAt, ct).ConfigureAwait(false);
+
+            // The live task, once ended, wakes the wait no more. Its transient fault is recovery control while the row
+            // is still the attempt that this instance admitted; a row claimed again by another attempt makes it stale.
+            // Only a poll begun after the task ended says which: a task that ended during this poll is read again at
+            // once (its snapshot may predate a claim that came before the fault).
+            if (wake is { IsCompleted: true })
+            {
+                if (!wakeEndedBeforePoll)
+                    continue;
+                if (wake.Exception?.InnerException is DbosWorkflowExecutionConflictException { IsTransient: true } transient
+                    && poll.ChildStatus == WorkflowState.Pending.ToDbString()
+                    && call.AdmissionToken is not null
+                    && string.Equals(poll.ChildOwnerXid, call.AdmissionToken, StringComparison.Ordinal))
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(transient);
+                wake = null;
+            }
+
+            await DelayAsync(call, wake, ct).ConfigureAwait(false);
+        }
+    }
+
+    // The parent's fence, then its deadline: see AwaitRecordedEndAsync.
+    private async Task ThrowUnlessFencedAsync(RecordedWaitCall call, string? parentStatus, string? parentOwnerXid, CancellationToken ct)
+    {
+        ThrowUnlessOwned(call, parentStatus, parentOwnerXid);
+        await ThrowAtDeadlineAsync(call, ct).ConfigureAwait(false);
+    }
+
+    // At or past the parent's deadline on Clock: cancels the parent under its token and throws
+    // DbosWorkflowCancelledException (or, when that cancel changed nothing, the end that a read of the parent gives).
+    private async Task ThrowAtDeadlineAsync(RecordedWaitCall call, CancellationToken ct)
+    {
+        if (call.DeadlineEpochMs is not { } deadline || Clock.GetUtcNow().ToUnixTimeMilliseconds() < deadline)
+            return;
+
+        if (WaitBeforeDeadlineCancel is { } beforeCancel)
+            await beforeCancel(ct).ConfigureAwait(false);
+        // The caller's token first: before the cancel, and after each of its two round trips.
+        ct.ThrowIfCancellationRequested();
+        // Only the parent's own attempt: a row claimed again since (another token) is not cancelled.
+        var cancelled = await CancelOwnedWorkflowAsync(call.ParentWorkflowId, call.OwnerXid, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (cancelled)
+            throw new DbosWorkflowCancelledException(call.ParentWorkflowId);
+
+        // The cancel changed nothing: the parent was cancelled, or lost its token, just before it. Read which.
+        var again = await DbRetryAsync(
+            c => WorkflowDao.ReadWaitRecordAsync(call.ParentWorkflowId, call.FunctionId, c), ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        ThrowUnlessOwned(call, again.ParentStatus, again.ParentOwnerXid);
+        throw new DbosWorkflowCancelledException(call.ParentWorkflowId);
+    }
+
+    private static void ThrowUnlessOwned(RecordedWaitCall call, string? parentStatus, string? parentOwnerXid)
+    {
+        if (parentStatus == WorkflowState.Cancelled.ToDbString())
+            throw new DbosWorkflowCancelledException(call.ParentWorkflowId);
+        if (parentStatus != WorkflowState.Pending.ToDbString()
+            || !string.Equals(parentOwnerXid, call.OwnerXid, StringComparison.Ordinal))
+            throw new DbosWorkflowOwnershipLostException(call.ParentWorkflowId);
+    }
+
+    // Records the end at the wait's function ID, under the parent's fence. A write that inserted nothing (a lost reply
+    // of this wait's own write, a racer, or the fence) reads the row there with the fence, and validates it.
+    private async Task<WaitEnd> RecordAsync(RecordedWaitCall call, WaitEnd end, long startedAt, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (WaitRecordBeforeWrite is { } beforeWrite)
+            await beforeWrite(call.FunctionId, ct).ConfigureAwait(false);
+        var record = RecordedWait.Encode(call.ParentWorkflowId, call.FunctionId, end);
+        return await DbRetryAsync(async c =>
+        {
+            // Each attempt, retries included: the caller's token, then the parent's deadline, just before the write.
+            ct.ThrowIfCancellationRequested();
+            await ThrowAtDeadlineAsync(call, c).ConfigureAwait(false);
+            var inserted = await WorkflowDao.InsertWaitRecordAsync(
+                record, call.OwnerXid, startedAt, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), c).ConfigureAwait(false);
+            if (WaitRecordAfterWrite is { } afterWrite)
+                await afterWrite(c).ConfigureAwait(false);
+            if (inserted)
+                return end;
+
+            var winner = await WorkflowDao.ReadWaitRecordAsync(call.ParentWorkflowId, call.FunctionId, c).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            await ThrowUnlessFencedAsync(call, winner.ParentStatus, winner.ParentOwnerXid, c).ConfigureAwait(false);
+            if (!winner.Found)
+                throw new DbosWorkflowOwnershipLostException(call.ParentWorkflowId);
+            return RecordedWait.Decode(call.ParentWorkflowId, call.FunctionId, call.AwaitedWorkflowId, winner);
+        }, ct).ConfigureAwait(false);
+    }
+
+    // The poll interval, cut to the time left before the deadline (at least a millisecond: the fence ends the wait at
+    // the deadline); the live task, while not consumed, ends it early.
+    private async Task DelayAsync(RecordedWaitCall call, Task? wake, CancellationToken ct)
+    {
+        var delay = AwaitPollInterval;
+        if (call.DeadlineEpochMs is { } deadline)
+        {
+            var left = TimeSpan.FromMilliseconds(Math.Max(1, deadline - Clock.GetUtcNow().ToUnixTimeMilliseconds()));
+            if (left < delay)
+                delay = left;
+        }
+        if (wake is null)
+        {
+            await Task.Delay(delay, Clock, ct).ConfigureAwait(false);
+            return;
+        }
+
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var timer = Task.Delay(delay, Clock, stop.Token);
+        if (await Task.WhenAny(wake, timer).ConfigureAwait(false) == wake)
+            await stop.CancelAsync().ConfigureAwait(false); // disposes the timer
+        ct.ThrowIfCancellationRequested();
+    }
 
     public Task CancelWorkflowsAsync(IReadOnlyList<string> workflowIds, CancellationToken ct = default) =>
         DbRetryAsync(c => WorkflowDao.CancelWorkflowsAsync(workflowIds, c), ct);

@@ -318,16 +318,21 @@ public sealed class Dbos : IAsyncDisposable
     public WorkflowHandle<T> RetrieveWorkflow<T>(string workflowId)
     {
         ArgumentException.ThrowIfNullOrEmpty(workflowId);
-        EnsureLaunched(nameof(RetrieveWorkflow));
-        return new WorkflowHandleDbPoll<T>(_systemDatabase!, _serializer!, workflowId);
+        var executor = EnsureLaunched(nameof(RetrieveWorkflow));
+        return new WorkflowHandleDbPoll<T>(_systemDatabase!, _serializer!, workflowId) { Issuer = executor };
     }
 
-    /// <summary>Polls the database until the workflow completes, then returns its result.</summary>
+    /// <summary>
+    /// Polls the database until the workflow completes, then returns its result. In a workflow body that this instance
+    /// runs (not in a step), the wait is recorded (issue #109): it takes the body's next function ID, records the end
+    /// there, and its replay returns the recorded end.
+    /// </summary>
     public Task<T> GetResultAsync<T>(string workflowId, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(workflowId);
-        EnsureLaunched(nameof(GetResultAsync));
-        return _systemDatabase!.AwaitWorkflowResultAsync<T>(workflowId, _serializer!, ct);
+        var executor = EnsureLaunched(nameof(GetResultAsync));
+        return executor.TryAwaitRecorded<T>(workflowId, null, null, missingIsAnEnd: false, ct)
+            ?? _systemDatabase!.AwaitWorkflowResultAsync<T>(workflowId, _serializer!, ct);
     }
 
     /// <summary>Returns the current status of a workflow, or <c>null</c> if no such workflow exists.</summary>

@@ -9,7 +9,9 @@ namespace Dbos.Transact.Tests.Fixtures;
 
 /// <summary>
 /// A SQLite system database, built as <c>SqliteSystemDatabase</c> (which is sealed), that records whether it was
-/// started and disposed: for tests of what a launch opens and closes.
+/// started and disposed: for tests of what a launch opens and closes. Given a <see cref="StatementLog" />, its
+/// connections (the DAOs' and its own) are <see cref="CountingSqliteConnection" />s that log every statement: for the
+/// tests that count statements (DC-13).
 /// </summary>
 public sealed class TrackingSqliteSystemDatabase : SystemDatabase
 {
@@ -26,10 +28,13 @@ public sealed class TrackingSqliteSystemDatabase : SystemDatabase
     public bool Started { get; private set; }
     public bool Disposed { get; private set; }
 
-    public TrackingSqliteSystemDatabase(string connectionString, IDbosSerializer serializer)
+    private readonly StatementLog? _log;
+
+    public TrackingSqliteSystemDatabase(string connectionString, IDbosSerializer serializer, StatementLog? log = null)
     {
         _connectionString = connectionString;
-        DbConnection Factory() => new SqliteConnection(_connectionString);
+        _log = log;
+        DbConnection Factory() => NewConnection();
 
         WorkflowDao = new SqliteWorkflowDao(Factory);
         StepsDao = new SqliteStepsDao(Factory);
@@ -40,9 +45,12 @@ public sealed class TrackingSqliteSystemDatabase : SystemDatabase
         EventDispatchKvDao = new SqliteEventDispatchKvDao(Factory);
     }
 
+    private SqliteConnection NewConnection() =>
+        _log is null ? new SqliteConnection(_connectionString) : new CountingSqliteConnection(_connectionString, _log);
+
     protected override async Task<DbConnection> OpenConnectionAsync(CancellationToken ct)
     {
-        var connection = new SqliteConnection(_connectionString);
+        var connection = NewConnection();
         await connection.OpenAsync(ct).ConfigureAwait(false);
         return connection;
     }

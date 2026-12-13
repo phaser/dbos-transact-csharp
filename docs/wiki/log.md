@@ -320,3 +320,71 @@ Each entry follows this format:
 - **Pages updated**: `concepts/child-workflows.md` (a step lets the transient race out; what a waiter does). `index.md` unchanged: no page added.
 - **Notes**:
   - **A step must not checkpoint the transient race**: its recorded error replays without the flag, so the recovered workflow would end in ERROR.
+
+### 2026-12-13 — Port Decision Capture (child workflows, part 2: the recorded wait and the proxy call)
+
+- **Source/Trigger**: Issue #109 and its design review (findings D109-1..10).
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (the recorded wait: issuer, ID at the call, precedence, one
+  statement per read, delays, the live task and its transient, ends, kinds; the proxy call; seams and clock; the
+  provisional stored form, synchronous throw, queue deadlock and divergences). `index.md`: the page's date.
+- **Notes**:
+  - **The parent before the child**: the caller's token, the parent's fence and its deadline are checked before the
+    awaited row at every read, the replay's included; none of these ends is recorded.
+  - **Issuer, not database**: a handle is recorded only when the executor that issued it runs the body; a client can
+    wrap the same `SystemDatabase`.
+  - **One encoder for the record**: the stored form is provisional, and only `RecordedWait` changes with the choice.
+  - **The live transient is recovery control** only while the awaited row is PENDING under the token this process
+    admitted it with; otherwise the flag is stale.
+
+### 2026-12-13 — Port Decision Capture (child workflows: no compatibility gate for 0.2.x rows)
+
+- **Source/Trigger**: The maintainer's decision on the limits of part 1 (#108): no upgrade gate for work begun under
+  0.2.x; an upgrade note instead.
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (DC-9: no gate; the README's upgrade note). `index.md` unchanged.
+- **Notes**:
+  - **An upgrade note, not a gate**: the README's "do not release" warning is replaced by a plain note: a 0.2.x
+    workflow whose body starts workflows or awaits a workflow's result should finish, or be cancelled, before the
+    upgrade.
+
+### 2026-12-13 — Port Decision Capture (child workflows, part 2: review of #110)
+
+- **Source/Trigger**: The review of #110 (the recorded wait and the proxy call).
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (the wait's owner token, the caller's token around reads, writes
+  and the deadline's cancel, the live transient's poll, the NULL-named ends, the proxy call's CancellationToken and
+  its order of refusals). `index.md` unchanged.
+- **Notes**:
+  - **Only under the owner token**: a recorded wait without its parent's owner token is refused before any read; the
+    deadline's cancel is always the owned one, never the broad cancel.
+  - **The caller's token first, everywhere**: after each read, before each insert attempt and around the deadline's
+    cancel.
+  - **A NULL serialization marks the ends without a payload**: no serializer name is reserved, so no custom serializer
+    is refused for its name.
+  - **A proxy call's CancellationToken is the caller's** (the first parameter of exactly that type): the child's
+    inputs hold null in every such slot and its body gets `CancellationToken.None`, live and recovered. A plain start
+    of such a workflow still fails with the default serializer (#123).
+  - **An end without a payload names its workflow**: the JSON's `workflowId` must equal the row's awaited ID, else the
+    record is refused (D110-9).
+  - **Which waits poll**: outside the recorded scope, only the handle that a start returned while it runs the workflow
+    here awaits its task; retrieved and resumed handles poll, also for a workflow that runs here.
+
+### 2026-12-13 — Port Decision Capture (child workflows, part 2: the owner's two refusals)
+
+- **Source/Trigger**: The owner's answers on the two choices held in #110: the self-wait, and the encoding of the
+  wait's record.
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (a body's wait for its own result is refused; the wait's stored
+  form is the plain pair, with the name `DBOS.getResult` reserved). `index.md` unchanged.
+- **Notes**:
+  - **The stored form is settled**: the pair (the name `DBOS.getResult` with the awaited ID), no envelope; the earlier
+    "provisional" entries above are superseded. Its stored form is now pinned by tests.
+  - **A child named like a wait is refused** before any function ID is taken (start, queued start, proxy call), and
+    the provider API's child start refuses such a row; top-level workflows and steps of that name are unchanged.
+  - **A self-wait is refused** in a body (the recorded scope) before a function ID is taken, so its replay meets the
+    same refusal; in a step it is neither recorded nor refused.
+  - Neither refusal exists in the other DBOS libraries.
+  - **A wait in a step is not bounded by the body's deadline**: it is unrecorded and can hang until its caller's
+    token cancels it or someone intervenes. The proxy call's N+1 stays the call's only on a refusal after the
+    reservation; the checks before it spend no ID.

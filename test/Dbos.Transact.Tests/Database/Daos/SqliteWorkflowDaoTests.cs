@@ -1,6 +1,7 @@
 using Dbos.Transact.Database;
 using Dbos.Transact.Migrations;
 using Dbos.Transact.Sqlite.Database;
+using Dbos.Transact.Sqlite.Database.Daos;
 using Dbos.Transact.Tests.Fixtures;
 using Dbos.Transact.Workflow;
 using Microsoft.Data.Sqlite;
@@ -107,5 +108,26 @@ public sealed class SqliteWorkflowDaoTests : IAsyncLifetime, IDisposable
     {
         await using var db = await CreateAsync();
         await WorkflowDaoTests.EmptyFilterListsFilterNothing(db);
+    }
+
+    [Fact]
+    public async Task ReadWaitRecord_GivesTheParentsFenceAndTheOperationAtItsId()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AWaitRecordReadGivesTheParentsFenceAndTheOperationAtItsId(db, new SqliteWorkflowDao(() => new SqliteConnection(_fixture.ConnectionString)));
+    }
+
+    [Fact]
+    public async Task ReadWaitPoll_GivesTheParentsFenceAndTheAwaitedRow()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AWaitPollGivesTheParentsFenceAndTheAwaitedRow(db, new SqliteWorkflowDao(() => new SqliteConnection(_fixture.ConnectionString)));
+    }
+
+    [Fact]
+    public async Task InsertWaitRecord_InsertsOnlyUnderItsParentsFenceAndOnlyOnce()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AWaitRecordIsInsertedOnlyUnderItsParentsFenceAndOnlyOnce(db, new SqliteWorkflowDao(() => new SqliteConnection(_fixture.ConnectionString)), SetStoredStateAsync);
     }
 }
