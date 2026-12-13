@@ -2588,9 +2588,9 @@ file static class ChildWorkflowScenarios
                 await counters.Entered(childId).WaitAsync(Wait);
                 await clock.WhenArmedAsync().WaitAsync(Wait);
                 await DeleteRowAsync(dialect, childId);
-                await DriveAsync(clock, first.Task);
+                clock.Advance(Poll); // one poll, which finds no row: the end
+                Assert.Equal($"{childId} missing", await first.Task.WaitAsync(Wait));
                 parentId = await stopping;
-                Assert.Equal($"{childId} missing", await first.Task);
             }
             else if (handle == "live")
             {
