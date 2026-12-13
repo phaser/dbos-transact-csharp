@@ -320,3 +320,19 @@ Each entry follows this format:
 - **Pages updated**: `concepts/child-workflows.md` (a step lets the transient race out; what a waiter does). `index.md` unchanged: no page added.
 - **Notes**:
   - **A step must not checkpoint the transient race**: its recorded error replays without the flag, so the recovered workflow would end in ERROR.
+
+### 2026-12-13 — Port Decision Capture (child workflows, part 2: the recorded wait and the proxy call)
+
+- **Source/Trigger**: Issue #109 and its design review (findings D109-1..10).
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (the recorded wait: issuer, ID at the call, precedence, one
+  statement per read, delays, the live task and its transient, ends, kinds; the proxy call; seams and clock; the
+  provisional stored form, synchronous throw, queue deadlock and divergences). `index.md`: the page's date.
+- **Notes**:
+  - **The parent before the child**: the caller's token, the parent's fence and its deadline are checked before the
+    awaited row at every read, the replay's included; none of these ends is recorded.
+  - **Issuer, not database**: a handle is recorded only when the executor that issued it runs the body; a client can
+    wrap the same `SystemDatabase`.
+  - **One encoder for the record**: the stored form is provisional, and only `RecordedWait` changes with the choice.
+  - **The live transient is recovery control** only while the awaited row is PENDING under the token this process
+    admitted it with; otherwise the flag is stale.

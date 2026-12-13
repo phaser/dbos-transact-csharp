@@ -167,13 +167,14 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
 ### Child workflows (on `main`, not released)
 
 > **Do not release `main` as it is.** A workflow that a 0.2.x executor started and that is still running when the new
-> version recovers it can replay wrongly: in 0.2.x a start in a body took no function ID, so after the upgrade every
-> later step of that body is one function ID further. A replay then either meets a recorded step where it now starts a
-> child (refused with `DbosUnexpectedStepException`: the workflow fails) or, when the old run stopped before its next
-> step, finds nothing there and **starts a second child** beside the one 0.2.x started, before any mismatch is seen.
-> The release waits for a compatibility gate for such rows. Until then, the rule for an upgrade is: let every workflow
-> whose body starts workflows finish (or cancel it) before the new version runs. A version bump alone does not keep
-> the new executors away from these rows: rows written without an application version are claimed by every version.
+> version recovers it can replay wrongly: in 0.2.x neither a start in a body nor an awaited result took a function ID,
+> so after the upgrade every later step of that body is one function ID further (or more). A replay then either meets
+> a recorded step where it now starts a child (refused with `DbosUnexpectedStepException`: the workflow fails) or,
+> when the old run stopped before its next step, finds nothing there and **starts a second child** beside the one
+> 0.2.x started, before any mismatch is seen. The release waits for a compatibility gate for such rows. Until then,
+> the rule for an upgrade is: let every workflow whose body starts workflows or awaits a workflow's result finish (or
+> cancel it) before the new version runs. A version bump alone does not keep the new executors away from these rows:
+> rows written without an application version are claimed by every version.
 
 `StartWorkflowAsync` called from a workflow body (not from a step) starts a **child** of that workflow:
 
@@ -236,23 +237,72 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   start in another flow of the same body, while a step runs, is a child start.
 - **Not a child.** A start outside any workflow, or through another DBOS instance than the one that runs the body, is
   unchanged: an unrelated workflow.
+- **Awaiting a result in a body is recorded.** In a workflow body (not in a step), `GetResultAsync` on a handle that
+  this DBOS instance issued (a start, a child start, `RetrieveWorkflow`, `ResumeWorkflowAsync`) and
+  `Dbos.GetResultAsync(workflowId)` take the body's next function ID at the call (waits take their IDs in call order,
+  also in one `Task.WhenAll`), wait for the awaited workflow's end in its row, and record that end at the ID: an
+  operation named `DBOS.getResult` whose `child_workflow_id` is the awaited workflow (`ListWorkflowStepsAsync` lists
+  it). A replay returns the recorded end, even after the awaited workflow was resumed, rewritten or deleted: its value
+  (decoded and coerced to the asked type), its error (with the decoder's limits),
+  `DbosAwaitedWorkflowCancelledException`, or `DbosMaxRecoveryAttemptsExceededException` (its limit unknown). The
+  wait gives the durable end from the row, also for a handle whose workflow runs in this process. A replay that meets
+  another operation at the wait's ID (a step, a child start, or a wait on another workflow), and a step or a start
+  that meets a recorded wait, is refused with `DbosUnexpectedStepException`, which names both.
+- **The wait's own parent comes first (changed).** At each read (the replay's, each poll, the read after a write), in
+  this order: the caller's cancellation token; the parent cancelled (`DbosWorkflowCancelledException`) or no longer
+  `PENDING` under its execution's owner token (`DbosWorkflowOwnershipLostException`); the parent's stored deadline, at
+  which the wait cancels its parent while it still holds its token (`DbosWorkflowCancelledException`); only then the
+  awaited row. None of these ends is recorded. Before, a wait in a body waited on after its parent was cancelled,
+  recovered elsewhere or past its deadline. The record is written in one statement, only while the parent is
+  `PENDING` under its token; a write whose reply was lost returns the end recorded. Each poll is one statement, once a
+  second; the last delay before the deadline is cut to the time left.
+- **A missing row.** A recorded wait on a handle from a child start throws `DbosNonExistentWorkflowException`
+  (recorded) when the child's row is gone. Every other wait keeps polling, as before: the row may come later.
+- **The child's transient race.** When a child that runs in this process lets out the transient
+  `DbosWorkflowExecutionConflictException` (above), a recorded wait on its handle rethrows it unrecorded while the
+  child's row is still `PENDING` under the run this process admitted; the parent then stays `PENDING` for its
+  recovery, whose replay waits again. A row that a newer run claimed is waited for to its end.
+- **Not recorded:** a wait outside a body or in a step (unchanged); a wait on a handle of a `DbosClient` (also one on
+  the same system database) or of another DBOS instance, which takes no function ID; a handle class of your own;
+  a database fault that outlasts the retries.
+- **The proxy call (changed).** A `[Workflow]` method called through its proxy in a body of the instance that
+  registered it starts the workflow as a child at the next function ID N and waits for it, recorded at N+1. Both IDs
+  are taken at once, so concurrent flows of the body never split them, and N+1 stays the call's even when the start is
+  refused. The call returns the child's durable value, coerced to the method's return type (`T` of `Task<T>` or
+  `ValueTask<T>`; nothing for `void`, `Task` and `ValueTask`), or throws its error as a handle's wait does. It threw
+  `NotSupportedException` before. In a step it throws `InvalidOperationException` (a step can run more than once);
+  outside a body, or through another instance, it still throws `NotSupportedException`. A `[Workflow]` method that
+  returns `ValueTask` or `ValueTask<T>` now has its task awaited and its value recorded, in every start (before, the
+  task object itself was taken as the value).
+- **Limits of the wait.** Its stored form is provisional: it may change before a release, so rows written by `main`
+  are not promised to replay in the release. A child started under the workflow name `DBOS.getResult` is read as a
+  recorded wait on its replay, and refused. A `[Workflow]` method that throws before it returns its task (a body that
+  is not `async`) records the reflection wrapper (`TargetInvocationException`) as its error, not the error it threw,
+  as on 0.2.x: a handle's wait and a proxy call read that same recorded error, before and after a replay. A parent
+  that waits for a child queued behind it, on a queue whose concurrency is 1, waits until its deadline, or for ever
+  without one. A body that awaits its own workflow ID waits for ever.
+- **Divergences from the other DBOS libraries.** Java and TypeScript can answer a wait from the live result; this port
+  answers from the row only. TypeScript leaves out of the record only its own cancellation and suspension; this port
+  also leaves out database faults. Python records after the wait and does not read its record on replay; this port's
+  replay reads it and checks it. At a recorded wait's ID, Java checks the operation's name only; this port also
+  checks the awaited workflow.
 - **`ListWorkflowsAsync` order (changed).** Rows with the same `created_at` are now ordered by workflow ID, in the
   list's direction, so the order is total: pages read with `Limit` and `Offset` over a result set that does not change
   between them repeat and skip no row. Rows added or removed between two pages still shift the offsets, and can make
   a row repeat or be skipped. Rows with different `created_at` keep their order.
 
-Not yet (later parts of the same work): awaiting a child in a body is not recorded (`GetResultAsync` polls, as before),
-a `[Workflow]` method called through its proxy still throws `NotSupportedException`, cancelling a parent does not
-cancel its children, and a child whose start failed after its commit with the database gone stays `PENDING` until
-the next recovery of its executor. A refusal recorded by a serializer other than the two built-in ones replays as that
-serializer rebuilds it.
+Not yet (later parts of the same work): cancelling a parent does not cancel its children, and a child whose start
+failed after its commit with the database gone stays `PENDING` until the next recovery of its executor. A refusal
+recorded by a serializer other than the two built-in ones replays as that serializer rebuilds it.
 
 Provider API (for a dialect outside this repository): `WorkflowDao.StartChildWorkflowAsync` (new) holds the rules,
 over a `ChildStartSession` (new; it owns the connection and the transaction, commits, and on disposal rolls back what
 was not committed and closes the connection) that a dialect opens in `WorkflowDao.BeginChildStartAsync` (new, virtual:
 without it a child start throws `NotSupportedException`); new records `ChildStartParent` and `ChildStartResult`, and
 `SystemDatabase.StartChildWorkflowAsync`. `StepsDao.CheckStepExecutionTxnAsync` must refuse a recorded child start
-(`StepsDao.ThrowIfNotTheStep`, new).
+(`StepsDao.ThrowIfNotTheStep`, new), and a recorded wait. The recorded wait reads and writes through
+`WorkflowDao.ReadWaitRecordAsync`, `ReadWaitPollAsync` and `InsertWaitRecordAsync` (new, virtual: without them a
+wait in a body throws `NotSupportedException`), with the records `WaitRecordRead` and `WaitPollRead` (new).
 
 ### Provider API changed (v0.2.1)
 

@@ -3,7 +3,7 @@ title: "Child Workflows"
 type: concept
 tags: [core, workflows, recovery, port-decision, dialect-postgres, dialect-sqlite, advanced]
 created: 2026-12-12
-updated: 2026-12-12
+updated: 2026-12-13
 sources: []
 confidence: medium
 ---
@@ -14,8 +14,9 @@ confidence: medium
 
 A child workflow is a workflow started from the body of another workflow (its parent). The start is part of the
 parent's durable history: the parent records it at a function ID, as it records a step, so a replay of the parent
-after a crash gets the same child and does not start a second one. Part 1 (issue #107) covers the start; recorded
-waits, cancel cascades and the repair of stuck children come in later parts.
+after a crash gets the same child and does not start a second one. A wait for a workflow's result in the body is
+recorded too, so a replay gets the same end. Part 1 (issue #107) covers the start; part 2 (issue #109) the recorded
+wait and the proxy call; cancel cascades and the repair of stuck children come in later parts.
 
 ## How It Works
 
@@ -69,13 +70,55 @@ waits, cancel cascades and the repair of stuck children come in later parts.
   path. The claim (shared by every queued workflow, in both dialects' `QueuesDao`) stops a deadline at the same
   last millisecond: an uncapped one made the claimed run fail to read its own row, and the workflow stayed PENDING.
 
+- **Recorded wait** (part 2, `SystemDatabase.AwaitRecordedEndAsync`). A wait in a body, not in a step, on a handle
+  whose issuer is the ambient context's executor (every handle the executor or `Dbos` makes carries it; a
+  `DbosClient`'s has none, and database equality is not enough, since a client can wrap the same `SystemDatabase`),
+  or `Dbos.GetResultAsync(id)` of that instance, takes the next function ID M synchronously at the call
+  (`DbosExecutor.TryAwaitRecorded`), so waits take their IDs in call order. It records the end at M as `DBOS.getResult`
+  with `child_workflow_id` = the awaited ID. Order at every read (the replay's read of M, each poll, the read of a
+  write's winner): the caller's token; the parent's fence (CANCELLED: `DbosWorkflowCancelledException`; not PENDING
+  under the body's token: `DbosWorkflowOwnershipLostException`); the parent's stored deadline on `Clock`
+  (`now >= deadline`: `CancelOwnedWorkflowAsync`, true gives Cancelled, false reads the fence again for the cause);
+  then the recorded or awaited row. None of these ends is recorded.
+- **One statement per read.** The replay read joins the parent's row to the operation at M; each poll left-joins the
+  parent's row to the awaited row (the fence is read when that row is gone); the insert is the step record's shape
+  (PostgreSQL: a CTE that locks the parent `FOR NO KEY UPDATE` under the token, `ON CONFLICT DO NOTHING`; SQLite: one
+  `INSERT ... SELECT ... WHERE EXISTS` with `ON CONFLICT DO NOTHING`). An insert that inserts nothing (a lost reply of
+  its own write, a racer, the fence) reads M again with the fence and validates it, inside `DbRetryAsync`. A start and
+  a wait send 8 statements whatever the parent's history (DC-13).
+- **Delays and the live task.** Each delay is `min(AwaitPollInterval, deadline - now)` on `Clock`. A live handle's
+  task wakes the wait once; after it ended the wait runs on the clock alone. Its transient fault
+  (`DbosWorkflowExecutionConflictException { IsTransient: true }`) is rethrown unrecorded only while the polled row is
+  PENDING under the handle's admission token (`WorkflowInitResult.OwnerXid`); a row claimed by a newer attempt makes
+  the flag stale, and the wait goes on to that attempt's end.
+- **Ends** (`WaitEnd`, the one place where a row's end becomes what a wait gives; the direct wait uses it too):
+  SUCCESS and ERROR as the row stores them, with the reader's serialization name frozen (the configured one for a
+  legacy NULL); ERROR without a payload, CANCELLED, dead-lettered and a missing row as a fixed JSON under the
+  serialization `dbos-wait-end`, which no configured serializer touches. A missing row ends only a recorded wait on a
+  child start's handle (`DbosNonExistentWorkflowException`); a retrieved handle and a wait by ID keep polling, as Java's
+  `failIfMissing`.
+- **Kinds** (pair encoding, `RecordedWait`, the one encoder and decoder): a step is (any name, no child ID), a child
+  start (its workflow name, a child ID), a wait (`DBOS.getResult`, a child ID). The step check, the start's replay
+  and the wait's replay each refuse the other kinds with `DbosUnexpectedStepException`; the wait's replay also
+  refuses a wait on another target (Java checks the name only).
+- **Proxy call** (`DbosExecutor.CallChildWorkflowAsync`). `DbosContext.ReserveFunctionIds(2)` (one `Interlocked.Add`):
+  the start at N, the wait at N+1, which stays the call's when the start is refused. The value is coerced
+  (`ArgumentCoercion`) to `T` of `Task<T>` / `ValueTask<T>`, none for `void` / `Task` / `ValueTask`. In a step:
+  `InvalidOperationException`; outside a body or through another instance: `NotSupportedException`, unchanged. The
+  interceptor wraps a non-generic `ValueTask`, and a workflow's `ValueTask` results are unwrapped (before, the task
+  object itself was taken as the value).
+
 ## Key Parameters
 
 - `StartWorkflowOptions.WorkflowId` (the child's ID), `QueueName` / `DeduplicationId` (queued child, dedup refusal),
   `Timeout` / `Deadline` (Java's `resolveTimeoutAndDeadline`: a call's deadline wins, then its timeout or
   `Timeout.None`, else the parent's deadline, never its timeout).
 - Internal test seams on `SystemDatabase`: `ChildStartBeforeTransaction`, `ChildStartBeforeCommit` (after both writes),
-  `ChildStartAfterCommit` (inside the retry boundary).
+  `ChildStartAfterCommit` (inside the retry boundary); for the wait `WaitRecordBeforeWrite` (outside the write),
+  `WaitRecordAfterWrite` (inside the retry boundary: a retryable throw plays a lost reply) and
+  `WaitBeforeDeadlineCancel`.
+- `SystemDatabase.Clock` (internal `TimeProvider`, `ManualClock` in tests) drives the wait's delays and deadline;
+  `SystemDatabase.AwaitPollInterval` is 1 s.
 
 ## When To Use
 
@@ -99,6 +142,21 @@ Start work from a workflow body that must happen exactly once per parent run and
   failed by a mismatch reports `InvalidOperationException("[type] message")` to its waiter.
 - A top-level direct start with only a timeout stores no deadline (a claim sets it for a queued one); a direct child
   stores one (above).
+- **The wait's stored form is provisional.** Two encodings were weighed: the pair above with a refusal of a child
+  start named `DBOS.getResult`, or a versioned envelope. Only `RecordedWait` changes with the choice. Until then a
+  child started under that name is read as a wait on its replay, and refused.
+- **0.2.x rows (DC-9) also for waits.** A 0.2.x wait took no ID, so a 0.2.x workflow in flight whose body only waited
+  is shifted too: drain it before the upgrade.
+- **Synchronous throw.** A `[Workflow]` method that throws before it returns its task records the reflection's
+  `TargetInvocationException` as its error (as on 0.2.x); the proxy call and a handle's wait read the same record. A
+  fix belongs on `main` on its own, not in the proxy call.
+- **Queue deadlock.** A parent that waits for a child queued behind it on a queue of concurrency 1 waits until its
+  deadline, or for ever without one; the bounding policy is designed with the cancel cascade. A body that awaits its
+  own ID waits for ever.
+- **Divergences.** Java and TypeScript can answer a wait from the live result; this port reads the row only.
+  TypeScript leaves out of the record only its own cancellation and suspension; this port also leaves out database
+  faults. Python records after the wait and does not read its record on replay; this port's replay reads and checks
+  it.
 
 ## Related Concepts
 
@@ -110,5 +168,10 @@ Start work from a workflow body that must happen exactly once per parent run and
 ## Sources
 
 - Java reference: `dbos-transact-java` `DBOSExecutor.getParent`, `recordedChild`, `WorkflowDAO.initWorkflowStatus`
-  with a parent, `DBOSContext.resolveTimeoutAndDeadline`.
-- Issue #107 and its pull request.
+  with a parent, `DBOSContext.resolveTimeoutAndDeadline`; for the wait `DBOSExecutor.getResult` and
+  `awaitWorkflowResult` (`failIfMissing`).
+- Python reference: `dbos` `_core.py` (`WorkflowHandleFuture._get_result`, `WorkflowHandlePolling._get_result`),
+  `_dbos.py` (`DBOS.get_result`).
+- TypeScript reference: `dbos-transact-ts` `workflow.ts` (`InvokedHandle`, `RetrievedHandle`), `dbos-executor.ts`
+  (`retrieveWorkflow`).
+- Issues #107 and #109 and their pull requests.
