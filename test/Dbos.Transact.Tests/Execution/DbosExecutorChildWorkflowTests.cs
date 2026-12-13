@@ -431,7 +431,8 @@ file static class ChildWorkflowScenarios
         ChildCounters counters,
         Func<ParentContext, int, Task> untilHeld,
         Action<SystemDatabase>? configure = null,
-        StartWorkflowOptions? options = null)
+        StartWorkflowOptions? options = null,
+        Func<Dbos, string, Task>? beforeStop = null)
     {
         var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var never = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -453,6 +454,8 @@ file static class ChildWorkflowScenarios
         await reached.Task.WaitAsync(Wait);
         var status = await stopping.Dbos.GetWorkflowStatusAsync(parent.WorkflowId);
         Assert.Equal(WorkflowState.Pending, status!.Status);
+        if (beforeStop is not null)
+            await beforeStop(stopping.Dbos, parent.WorkflowId);
         return parent.WorkflowId;
     }
 
@@ -464,6 +467,11 @@ file static class ChildWorkflowScenarios
             Offset = offset,
             SortDesc = sortDesc,
         });
+
+    // A workflow's operations other than its recorded waits (issue #109): what the tests of the start look at. The tests
+    // of the recorded wait list every operation.
+    private static async Task<List<StepInfo>> StartsAndStepsOf(Dbos dbos, string workflowId) =>
+        (await dbos.ListWorkflowStepsAsync(workflowId)).Where(s => !RecordedWait.IsWait(s.FunctionName, s.ChildWorkflowId)).ToList();
 
     private static async Task<long> CountAsync(ChildWorkflowDialect dialect, string sql, params (string Name, object? Value)[] parameters) =>
         Convert.ToInt64(await dialect.Scalar(sql, parameters), System.Globalization.CultureInfo.InvariantCulture);
@@ -490,7 +498,7 @@ file static class ChildWorkflowScenarios
         Assert.Equal(WorkflowState.Success, child!.Status);
         Assert.Equal(parent.WorkflowId, child.ParentWorkflowId);
         Assert.Equal(((TimeSpan?)null, (DateTimeOffset?)null), (child.Timeout, child.Deadline));
-        var steps = await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId);
+        var steps = await StartsAndStepsOf(process.Dbos, parent.WorkflowId);
         Assert.Equal([0, 1], steps.Select(s => s.FunctionId));
         Assert.Null(steps[0].ChildWorkflowId);
         Assert.Equal(ChildNames.Child, steps[1].FunctionName);
@@ -515,7 +523,7 @@ file static class ChildWorkflowScenarios
 
         Assert.Equal($"{givenId}=20", await parent.GetResultAsync().WaitAsync(Wait));
         Assert.Equal(parent.WorkflowId, (await process.Dbos.GetWorkflowStatusAsync(givenId))!.ParentWorkflowId);
-        var step = Assert.Single(await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId));
+        var step = Assert.Single(await StartsAndStepsOf(process.Dbos, parent.WorkflowId));
         Assert.Equal((0, ChildNames.Child, givenId), (step.FunctionId, step.FunctionName, step.ChildWorkflowId));
         Assert.Equal(1, counters.Entries(givenId));
     }
@@ -537,7 +545,7 @@ file static class ChildWorkflowScenarios
         Assert.Equal($"{childId}=30", await parent.GetResultAsync().WaitAsync(Wait));
         var child = await process.Dbos.GetWorkflowStatusAsync(childId);
         Assert.Equal((queue.Name, parent.WorkflowId), (child!.QueueName, child.ParentWorkflowId));
-        var step = Assert.Single(await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId));
+        var step = Assert.Single(await StartsAndStepsOf(process.Dbos, parent.WorkflowId));
         Assert.Equal(childId, step.ChildWorkflowId);
         Assert.Equal(1, counters.Entries(childId));
     }
@@ -698,7 +706,7 @@ file static class ChildWorkflowScenarios
         Assert.Equal($"{childId}=10", await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
         Assert.Equal(1, counters.Entries(childId));
         Assert.Single(await ChildrenOf(restarted.Dbos, parentId));
-        Assert.Single(await restarted.Dbos.ListWorkflowStepsAsync(parentId));
+        Assert.Single(await StartsAndStepsOf(restarted.Dbos, parentId));
     }
 
     // A replay whose recorded child still runs, held by another executor (the parent's child, claimed from a queue
@@ -736,7 +744,7 @@ file static class ChildWorkflowScenarios
         counters.Hold.SetResult();
         Assert.Equal($"{childId}=10", await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
         Assert.Equal(1, counters.Entries(childId));
-        Assert.Single(await restarted.Dbos.ListWorkflowStepsAsync(parentId));
+        Assert.Single(await StartsAndStepsOf(restarted.Dbos, parentId));
     }
 
     // A start that fails inside its transaction, after both writes and before the commit, leaves neither the child's row
@@ -765,7 +773,7 @@ file static class ChildWorkflowScenarios
         Assert.Equal($"{childId}=10", await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
         Assert.Equal(1, counters.Entries(childId));
         Assert.Single(await ChildrenOf(restarted.Dbos, parentId));
-        Assert.Single(await restarted.Dbos.ListWorkflowStepsAsync(parentId));
+        Assert.Single(await StartsAndStepsOf(restarted.Dbos, parentId));
     }
 
     // DC-6: the start commits, and its acknowledgement is lost (one retryable fault after the commit, when both writes
@@ -803,7 +811,7 @@ file static class ChildWorkflowScenarios
         Assert.Equal(1, counters.Entries(childId));
         var child = await process.Dbos.GetWorkflowStatusAsync(childId);
         Assert.Equal((WorkflowState.Success, parent.WorkflowId), (child!.Status, child.ParentWorkflowId));
-        Assert.Single(await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId));
+        Assert.Single(await StartsAndStepsOf(process.Dbos, parent.WorkflowId));
     }
 
     // ── C8 / DC-1: the fence ──────────────────────────────────────────────────
@@ -839,7 +847,7 @@ file static class ChildWorkflowScenarios
 
         Assert.Equal($"lost {parent.WorkflowId}", await outcome.Task.WaitAsync(Wait));
         Assert.Null(await process.Dbos.GetWorkflowStatusAsync($"{parent.WorkflowId}-0"));
-        Assert.Empty(await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId));
+        Assert.Empty(await StartsAndStepsOf(process.Dbos, parent.WorkflowId));
         Assert.Empty(await ChildrenOf(process.Dbos, parent.WorkflowId));
     }
 
@@ -875,7 +883,7 @@ file static class ChildWorkflowScenarios
         await cancel.WaitAsync(Wait);
 
         Assert.Equal(parent.WorkflowId, (await process.Dbos.GetWorkflowStatusAsync(childId))!.ParentWorkflowId);
-        Assert.Equal(childId, Assert.Single(await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId)).ChildWorkflowId);
+        Assert.Equal(childId, Assert.Single(await StartsAndStepsOf(process.Dbos, parent.WorkflowId)).ChildWorkflowId);
         Assert.Equal(WorkflowState.Cancelled, (await process.Dbos.GetWorkflowStatusAsync(parent.WorkflowId))!.Status);
         afterTheStart.SetResult("released");
     }
@@ -964,7 +972,7 @@ file static class ChildWorkflowScenarios
         Assert.Equal(string.Join(",", ids.Select((id, i) => $"{id}={i * 10}")),
             await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
         Assert.All(ids, id => Assert.Equal(1, counters.Entries(id)));
-        Assert.Equal(ids, (await restarted.Dbos.ListWorkflowStepsAsync(parentId)).Select(s => s.ChildWorkflowId));
+        Assert.Equal(ids, (await StartsAndStepsOf(restarted.Dbos, parentId)).Select(s => s.ChildWorkflowId));
         Assert.Equal(3, (await ChildrenOf(restarted.Dbos, parentId)).Count);
     }
 
@@ -999,7 +1007,7 @@ file static class ChildWorkflowScenarios
         Assert.Equal(
             Enumerable.Range(0, 3).Select(n => $"{parent.WorkflowId}-{n}"),
             flowsSeen.Select(f => f[1]).Order(StringComparer.Ordinal));
-        var steps = await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId);
+        var steps = await StartsAndStepsOf(process.Dbos, parent.WorkflowId);
         Assert.Equal(steps.Select(s => $"{parent.WorkflowId}-{s.FunctionId}"), steps.Select(s => s.ChildWorkflowId));
     }
 
@@ -1076,7 +1084,7 @@ file static class ChildWorkflowScenarios
 
         Assert.Equal(takenId, await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
         Assert.Equal(found, (string?)await dialect.Scalar(RowSql, [("Id", takenId)]));
-        var step = Assert.Single(await restarted.Dbos.ListWorkflowStepsAsync(parentId));
+        var step = Assert.Single(await StartsAndStepsOf(restarted.Dbos, parentId));
         Assert.Equal((ChildNames.Child, takenId), (step.FunctionName, step.ChildWorkflowId));
         Assert.NotNull(step.Error);
         Assert.Equal(1, counters.Entries(takenId));
@@ -1161,7 +1169,7 @@ file static class ChildWorkflowScenarios
         var childId = byId ? takenId : $"{parent.WorkflowId}-0";
         Assert.Equal(byId ? $"{takenId}=20" : childId, await parent.GetResultAsync().WaitAsync(Wait));
         Assert.Equal([1, 2], attempts);
-        var step = Assert.Single(await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId));
+        var step = Assert.Single(await StartsAndStepsOf(process.Dbos, parent.WorkflowId));
         Assert.Equal(childId, step.ChildWorkflowId);
         Assert.Null(step.Error);
         Assert.Null(step.Output);
@@ -1219,7 +1227,7 @@ file static class ChildWorkflowScenarios
         });
 
         Assert.Equal($"{takenId}=10", await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
-        var step = Assert.Single(await restarted.Dbos.ListWorkflowStepsAsync(parentId));
+        var step = Assert.Single(await StartsAndStepsOf(restarted.Dbos, parentId));
         Assert.Equal((0, takenId), (step.FunctionId, step.ChildWorkflowId));
         Assert.Null(step.Error);
         Assert.Equal(parentId, (await restarted.Dbos.GetWorkflowStatusAsync(takenId))!.ParentWorkflowId);
@@ -1279,7 +1287,7 @@ file static class ChildWorkflowScenarios
             Assert.Equal(1, racing.Steps.Awaits);
             Assert.Equal(WorkflowState.Pending, (await racing.Dbos.GetWorkflowStatusAsync(outerId))!.Status);
             Assert.Equal(WorkflowState.Pending, (await racing.Dbos.GetWorkflowStatusAsync($"{outerId}-0"))!.Status);
-            var start = Assert.Single(await racing.Dbos.ListWorkflowStepsAsync(outerId)); // no checkpoint at the step
+            var start = Assert.Single(await StartsAndStepsOf(racing.Dbos, outerId)); // no checkpoint at the step
             Assert.Equal((0, $"{outerId}-0"), (start.FunctionId, start.ChildWorkflowId));
         }
         Assert.Equal(WorkflowDao.ChildInsertAttempts * SystemDatabase.MaxRetries, attempts.Count);
@@ -1288,7 +1296,7 @@ file static class ChildWorkflowScenarios
 
         Assert.Equal($"{takenId}=20", await restarted.Dbos.GetResultAsync<string>(outerId).WaitAsync(Wait));
         Assert.Equal($"{takenId}=20", await restarted.Dbos.GetResultAsync<string>($"{outerId}-0").WaitAsync(Wait));
-        var steps = await restarted.Dbos.ListWorkflowStepsAsync(outerId);
+        var steps = await StartsAndStepsOf(restarted.Dbos, outerId);
         Assert.Equal(2, steps.Count);
         Assert.Null(steps[1].Error);
         Assert.Equal(1, restarted.Steps.Awaits);
@@ -1326,7 +1334,7 @@ file static class ChildWorkflowScenarios
 
         Assert.Equal($"{takenId}=10", await parent.GetResultAsync().WaitAsync(Wait));
         Assert.Equal([.. Enumerable.Range(1, WorkflowDao.ChildInsertAttempts), 1], attempts);
-        var step = Assert.Single(await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId));
+        var step = Assert.Single(await StartsAndStepsOf(process.Dbos, parent.WorkflowId));
         Assert.Equal((0, takenId), (step.FunctionId, step.ChildWorkflowId));
         Assert.Null(step.Error);
         Assert.Equal(parent.WorkflowId, (await process.Dbos.GetWorkflowStatusAsync(takenId))!.ParentWorkflowId);
@@ -1361,7 +1369,7 @@ file static class ChildWorkflowScenarios
 
         Assert.Equal(childId, await parent.GetResultAsync().WaitAsync(Wait));
         Assert.Equal([1], attempts);
-        var step = Assert.Single(await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId));
+        var step = Assert.Single(await StartsAndStepsOf(process.Dbos, parent.WorkflowId));
         Assert.Equal(childId, step.ChildWorkflowId);
         Assert.Null(step.Error);
         Assert.Null(step.Output);
@@ -1388,7 +1396,7 @@ file static class ChildWorkflowScenarios
         var parent = await StartParent(process.Dbos);
 
         Assert.Equal(childId, await parent.GetResultAsync().WaitAsync(Wait));
-        var step = Assert.Single(await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId));
+        var step = Assert.Single(await StartsAndStepsOf(process.Dbos, parent.WorkflowId));
         Assert.Equal(childId, step.ChildWorkflowId);
         Assert.Null(step.Error);
     }
@@ -1497,7 +1505,7 @@ file static class ChildWorkflowScenarios
         var parent = await StartParent(process.Dbos);
 
         Assert.Equal($"the child refuses -1|{deadId}", await parent.GetResultAsync().WaitAsync(Wait));
-        var steps = await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId);
+        var steps = await StartsAndStepsOf(process.Dbos, parent.WorkflowId);
         Assert.Equal([failedId, deadId], steps.Select(s => s.ChildWorkflowId));
         Assert.All(steps, s => Assert.Null(s.Error));
         Assert.Equal((1, 1), (counters.Entries(failedId), counters.Entries(deadId)));
@@ -1523,7 +1531,7 @@ file static class ChildWorkflowScenarios
         Assert.Equal(first.WorkflowId, (await process.Dbos.GetWorkflowStatusAsync(sharedId))!.ParentWorkflowId);
         Assert.Single(await ChildrenOf(process.Dbos, first.WorkflowId));
         Assert.Empty(await ChildrenOf(process.Dbos, second.WorkflowId));
-        Assert.Equal(sharedId, Assert.Single(await process.Dbos.ListWorkflowStepsAsync(second.WorkflowId)).ChildWorkflowId);
+        Assert.Equal(sharedId, Assert.Single(await StartsAndStepsOf(process.Dbos, second.WorkflowId)).ChildWorkflowId);
         Assert.Equal(1, counters.Entries(sharedId));
     }
 
@@ -1548,7 +1556,7 @@ file static class ChildWorkflowScenarios
 
         Assert.Contains("Move the start into the workflow body", message);
         Assert.Contains($"inside step 1 of workflow {parent.WorkflowId}", message);
-        var steps = await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId);
+        var steps = await StartsAndStepsOf(process.Dbos, parent.WorkflowId);
         Assert.Equal([0, 1, 2], steps.Select(s => s.FunctionId));
         Assert.Equal(nameof(IChildTestSteps.StartFromAStepAsync), steps[1].FunctionName);
         Assert.NotNull(steps[1].Error);
@@ -1574,7 +1582,7 @@ file static class ChildWorkflowScenarios
         var parent = await StartParent(process.Dbos, 2);
 
         Assert.Equal($"2:{parent.WorkflowId}-1=20", await parent.GetResultAsync().WaitAsync(Wait));
-        var steps = await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId);
+        var steps = await StartsAndStepsOf(process.Dbos, parent.WorkflowId);
         Assert.Equal([(0, (string?)null), (1, $"{parent.WorkflowId}-1")], steps.Select(s => (s.FunctionId, s.ChildWorkflowId)));
     }
 
@@ -1627,7 +1635,7 @@ file static class ChildWorkflowScenarios
         var parts = (await parent.GetResultAsync().WaitAsync(Wait)).Split('|');
         Assert.Equal(("30", $"{parent.WorkflowId}-0"), (parts[1], parts[2])); // the child took function ID 0
         Assert.Null((await process.Dbos.GetWorkflowStatusAsync(parts[0]))!.ParentWorkflowId);
-        var step = Assert.Single(await process.Dbos.ListWorkflowStepsAsync(parent.WorkflowId));
+        var step = Assert.Single(await StartsAndStepsOf(process.Dbos, parent.WorkflowId));
         Assert.Equal($"{parent.WorkflowId}-0", step.ChildWorkflowId);
     }
 
@@ -1666,7 +1674,7 @@ file static class ChildWorkflowScenarios
         Assert.Equal("refused", await process.Dbos.GetResultAsync<string>(ids.ParentId).WaitAsync(Wait));
         Assert.Equal((0, "child (a child workflow start)", "AddOneAsync (a step)"), (refused!.StepId, refused.AttemptedName, refused.RecordedName));
         Assert.Null(await process.Dbos.GetWorkflowStatusAsync($"{ids.ParentId}-0"));
-        Assert.Single(await process.Dbos.ListWorkflowStepsAsync(ids.ParentId));
+        Assert.Single(await StartsAndStepsOf(process.Dbos, ids.ParentId));
         Assert.Equal(0, counters.Total);
     }
 
@@ -1891,11 +1899,11 @@ file static class ChildWorkflowScenarios
 
         counters.Hold = null;
         hold.TrySetResult();
-        var resumed = await admin.Dbos.ResumeWorkflowAsync<int>(childId);
-        Assert.Equal(10, await resumed.GetResultAsync().WaitAsync(Wait));
+        await admin.Dbos.ResumeWorkflowAsync<int>(childId); // PENDING again: its executor's next launch runs it
 
         await using var restarted = await LaunchAsync(dialect, executorId, counters, StartAndWait);
 
+        Assert.Equal(10, await restarted.Dbos.GetResultAsync<int>(childId).WaitAsync(Wait));
         Assert.Equal($"{childId} cancelled", await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
         Assert.Equal([Started(0, childId), Waited(1, childId)], await OperationsOf(restarted.Dbos, parentId));
     }
@@ -2414,16 +2422,19 @@ file static class ChildWorkflowScenarios
             await otherChild.GetResultAsync().WaitAsync(Wait);
             otherId = otherChild.WorkflowId;
         }
+        // Each first run ends child-0 before the stop (a wait in a step is not recorded), so the restart has nothing of it
+        // to recover.
         var parentId = await RunUntilHeldAndStopAsync(dialect, executorId, counters, async (c, n) =>
         {
             var child = await StartChild(c.Dbos, n);
             switch (meets)
             {
                 case "wait-at-step":
-                    await c.Steps.AddOneAsync(n);
+                    await c.Steps.AwaitInAStepAsync(child.WorkflowId);
                     break;
                 case "wait-at-start":
                     await StartChild(c.Dbos, n + 1);
+                    await c.Steps.AwaitInAStepAsync(child.WorkflowId);
                     break;
                 default: // the recorded wait at 1
                     await child.GetResultAsync();
@@ -2463,7 +2474,7 @@ file static class ChildWorkflowScenarios
             "step-at-wait" => (nameof(IChildTestSteps.AddOneAsync), ChildNames.GetResult),
             "start-at-wait" => (ChildNames.Child, ChildNames.GetResult),
             "other-target" => (ChildNames.GetResult, ChildNames.GetResult),
-            "wait-at-step" => (ChildNames.GetResult, nameof(IChildTestSteps.AddOneAsync)),
+            "wait-at-step" => (ChildNames.GetResult, nameof(IChildTestSteps.AwaitInAStepAsync)),
             _ => (ChildNames.GetResult, ChildNames.Child),
         };
         Assert.StartsWith(attempted, refused.AttemptedName, StringComparison.Ordinal);
@@ -2548,9 +2559,9 @@ file static class ChildWorkflowScenarios
             }
             else
             {
-                parentId = await RunUntilHeldAndStopAsync(dialect, executorId, counters, async (c, n) => await StartChild(c.Dbos, n));
-                await using (var other = await LaunchAsync(dialect, NewExecutorId(), counters, (_, _) => Task.FromResult("unused")))
-                    Assert.Equal(10, await other.Dbos.GetResultAsync<int>($"{parentId}-0").WaitAsync(Wait));
+                // The child ends before the stop (awaited outside the body: no wait is recorded), so the restart attaches.
+                parentId = await RunUntilHeldAndStopAsync(dialect, executorId, counters, async (c, n) => await StartChild(c.Dbos, n),
+                    beforeStop: async (dbos, id) => Assert.Equal(10, await dbos.GetResultAsync<int>($"{id}-0").WaitAsync(Wait)));
                 await DeleteRowAsync(dialect, $"{parentId}-0");
                 gate.TrySetResult();
             }
@@ -2795,8 +2806,8 @@ file static class ChildWorkflowScenarios
     // ── C: what a start and a wait send (DC-13, D109-10) ──────────────────────
 
     // C1: a child start and a wait on its ended child send the same statements whatever the parent's history (none, or
-    // a few hundred steps): each statement on the operations names its function ID, and two of them write an operation
-    // (the start's record and the wait's).
+    // a few hundred steps), eight of them: each statement on the operations names its function ID, and two of them
+    // write an operation (the start's record and the wait's).
     public static async Task AStartAndAWaitSendTheSameKeyedStatementsWhateverTheParentsHistory(ChildWorkflowDialect dialect)
     {
         const int History = 200;
@@ -2839,6 +2850,9 @@ file static class ChildWorkflowScenarios
         var withHistory = await SentAsync(History);
 
         Assert.Equal(withoutHistory, withHistory);
+        // The start's five (the parent's fence, its replay read, the child's row, its read back, the start's record) and
+        // the wait's three (its replay read with the parent's fence, one poll of the ended child, its record).
+        Assert.Equal(8, withHistory.Count);
         Assert.All(
             withHistory.Where(s => s.Contains("operation_outputs", StringComparison.Ordinal)),
             s => Assert.Contains("function_id", s, StringComparison.Ordinal));

@@ -1,6 +1,7 @@
 using Dbos.Transact.Database;
 using Dbos.Transact.Migrations;
 using Dbos.Transact.Postgres.Database;
+using Dbos.Transact.Postgres.Database.Daos;
 using Dbos.Transact.Tests.Fixtures;
 using Dbos.Transact.Workflow;
 using Npgsql;
@@ -113,5 +114,26 @@ public sealed class PostgresWorkflowDaoTests : IClassFixture<PostgresFixture>
     {
         await using var db = await CreateAsync();
         await WorkflowDaoTests.EmptyFilterListsFilterNothing(db);
+    }
+
+    [Fact]
+    public async Task ReadWaitRecord_GivesTheParentsFenceAndTheOperationAtItsId()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AWaitRecordReadGivesTheParentsFenceAndTheOperationAtItsId(db, new PostgresWorkflowDao(() => new NpgsqlConnection(_fixture.ConnectionString), _schema));
+    }
+
+    [Fact]
+    public async Task ReadWaitPoll_GivesTheParentsFenceAndTheAwaitedRow()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AWaitPollGivesTheParentsFenceAndTheAwaitedRow(db, new PostgresWorkflowDao(() => new NpgsqlConnection(_fixture.ConnectionString), _schema));
+    }
+
+    [Fact]
+    public async Task InsertWaitRecord_InsertsOnlyUnderItsParentsFenceAndOnlyOnce()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AWaitRecordIsInsertedOnlyUnderItsParentsFenceAndOnlyOnce(db, new PostgresWorkflowDao(() => new NpgsqlConnection(_fixture.ConnectionString), _schema), SetStoredStateAsync);
     }
 }

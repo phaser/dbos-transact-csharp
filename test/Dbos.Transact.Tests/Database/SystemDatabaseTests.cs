@@ -2,6 +2,7 @@ using System.Data;
 using System.Data.Common;
 using Dbos.Transact.Database;
 using Dbos.Transact.Database.Daos;
+using Dbos.Transact.Exceptions;
 using Dbos.Transact.Json;
 using Dbos.Transact.Tests.Fixtures;
 using Dbos.Transact.Workflow;
@@ -95,6 +96,48 @@ public sealed class SystemDatabaseTests
         Assert.Equal(3, dao.Reads);
     }
 
+    // A data access class written for an earlier version still builds; a recorded wait through it is refused (issue #109).
+    [Fact]
+    public async Task AwaitRecordedEndAsync_ADaoWithoutRecordedWaitsRefusesIt()
+    {
+        var db = new TestSystemDatabase(new FixedWorkflowDao(null));
+
+        var ex = await Assert.ThrowsAsync<NotSupportedException>(() => db.AwaitRecordedEndAsync(Call(deadline: null), CancellationToken.None));
+        Assert.Equal("FixedWorkflowDao does not support recorded waits.", ex.Message);
+    }
+
+    // A recorded wait polls each poll interval, cut to the time left before its parent's deadline; at the deadline it
+    // cancels its parent under its token (issue #109).
+    [Fact]
+    public async Task AwaitRecordedEndAsync_CutsItsLastDelayToItsParentsDeadline()
+    {
+        var dao = new WaitingWorkflowDao();
+        var clock = new ManualClock();
+        var db = new TestSystemDatabase(dao) { Clock = clock };
+        var guard = TimeSpan.FromSeconds(30);
+
+        var wait = db.AwaitRecordedEndAsync(Call(clock.GetUtcNow().ToUnixTimeMilliseconds() + 1500), CancellationToken.None);
+
+        await clock.WhenArmedAsync(1).WaitAsync(guard);
+        Assert.Equal(1, dao.Polls);
+        clock.Advance(SystemDatabase.AwaitPollInterval);
+        await clock.WhenArmedAsync(1).WaitAsync(guard);
+        Assert.Equal(2, dao.Polls);
+
+        clock.Advance(TimeSpan.FromMilliseconds(499));
+        Assert.Equal(2, dao.Polls);
+        Assert.Null(dao.CancelledUnder);
+
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        var ex = await Assert.ThrowsAsync<DbosWorkflowCancelledException>(() => wait.WaitAsync(guard));
+        Assert.Equal("parent", ex.WorkflowId);
+        Assert.Equal(3, dao.Polls);
+        Assert.Equal("token", dao.CancelledUnder);
+    }
+
+    private static RecordedWaitCall Call(long? deadline) => new(
+        "parent", 0, "token", deadline, "child", DbosJsonSerializer.Instance, Live: null, AdmissionToken: null, MissingIsAnEnd: false);
+
     private static WorkflowStatus Status(string workflowId, WorkflowState state, string? output) => new(
         WorkflowId: workflowId, Status: state, WorkflowName: "MyWorkflow",
         ClassName: null, InstanceName: null, AuthenticatedUser: null, AssumedRole: null,
@@ -107,7 +150,30 @@ public sealed class SystemDatabaseTests
 
     // ── DAO stubs ─────────────────────────────────────────────────────────────
 
-    private sealed class FixedWorkflowDao(WorkflowStatus? status) : WorkflowDao
+    // A parent PENDING under "token" that waits for a PENDING child; its cancel under the token succeeds.
+    private sealed class WaitingWorkflowDao() : FixedWorkflowDao(null)
+    {
+        private int _polls;
+        public int Polls => Volatile.Read(ref _polls);
+        public string? CancelledUnder { get; private set; }
+
+        public override Task<WaitRecordRead> ReadWaitRecordAsync(string p, int f, CancellationToken ct = default) =>
+            Task.FromResult(new WaitRecordRead("PENDING", "token", false));
+
+        public override Task<WaitPollRead> ReadWaitPollAsync(string p, string c, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref _polls);
+            return Task.FromResult(new WaitPollRead("PENDING", "token", "PENDING"));
+        }
+
+        public override Task<bool> CancelOwnedWorkflowAsync(string w, string x, CancellationToken ct = default)
+        {
+            CancelledUnder = x;
+            return Task.FromResult(true);
+        }
+    }
+
+    private class FixedWorkflowDao(WorkflowStatus? status) : WorkflowDao
     {
         private int _reads;
 

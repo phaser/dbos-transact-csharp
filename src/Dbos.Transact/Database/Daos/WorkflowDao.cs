@@ -135,6 +135,9 @@ public abstract class WorkflowDao
         if (recorded.ChildWorkflowId is null)
             throw new DbosUnexpectedStepException(parent.WorkflowId, parent.FunctionId,
                 $"{initStatus.WorkflowName} ({ChildStartKind})", $"{recorded.FunctionName} ({StepKind})");
+        if (RecordedWait.IsWait(recorded.FunctionName, recorded.ChildWorkflowId))
+            throw new DbosUnexpectedStepException(parent.WorkflowId, parent.FunctionId,
+                $"{initStatus.WorkflowName} ({ChildStartKind})", $"{recorded.FunctionName} ({RecordedWait.Kind})");
         if (!string.Equals(recorded.FunctionName, initStatus.WorkflowName, StringComparison.Ordinal))
             throw new DbosUnexpectedStepException(parent.WorkflowId, parent.FunctionId, initStatus.WorkflowName, recorded.FunctionName);
 
@@ -279,6 +282,32 @@ public abstract class WorkflowDao
     /// whether it did. Port of Java's <c>WorkflowDAO.cancelOwnedWorkflow</c>.
     /// </summary>
     public abstract Task<bool> CancelOwnedWorkflowAsync(string workflowId, string ownerXid, CancellationToken ct = default);
+
+    /// <summary>
+    /// A recorded wait's read at its function ID (issue #109), in one statement: the parent's status and owner token,
+    /// and the operation recorded at <paramref name="functionId" />, keyed. Virtual, so that a data access class written
+    /// for an earlier version still builds: without it, a recorded wait throws <see cref="NotSupportedException" />.
+    /// </summary>
+    public virtual Task<WaitRecordRead> ReadWaitRecordAsync(string parentWorkflowId, int functionId, CancellationToken ct = default) =>
+        throw new NotSupportedException($"{GetType().Name} does not support recorded waits.");
+
+    /// <summary>
+    /// One poll of a recorded wait (issue #109), in one statement: the parent's status and owner token, left-joined to
+    /// the awaited workflow's row, so the parent's fence is read even when that row is gone. Virtual: see
+    /// <see cref="ReadWaitRecordAsync" />.
+    /// </summary>
+    public virtual Task<WaitPollRead> ReadWaitPollAsync(string parentWorkflowId, string awaitedWorkflowId, CancellationToken ct = default) =>
+        throw new NotSupportedException($"{GetType().Name} does not support recorded waits.");
+
+    /// <summary>
+    /// Inserts a recorded wait's operation (issue #109) in one statement, only while the parent is PENDING under
+    /// <paramref name="ownerXid" /> (any status check when it is null: a row without a token), taking the parent's row
+    /// lock as a step's record does. Returns whether it inserted the row; false when the row was there already, or the
+    /// parent's fence refused it (the caller reads which). Virtual: see <see cref="ReadWaitRecordAsync" />.
+    /// </summary>
+    public virtual Task<bool> InsertWaitRecordAsync(
+        StepResult record, string? ownerXid, long startedAtEpochMs, long completedAtEpochMs, CancellationToken ct = default) =>
+        throw new NotSupportedException($"{GetType().Name} does not support recorded waits.");
 
     public abstract Task<WorkflowStatus?> GetWorkflowStatusAsync(string workflowId, CancellationToken ct = default);
 

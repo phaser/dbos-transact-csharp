@@ -25,15 +25,16 @@ public abstract class StepsDao
         CancellationToken ct = default);
 
     /// <summary>
-    /// Refuses a recorded operation that is not the step being replayed: a child workflow start (it names a child
-    /// workflow; the mismatch then names both kinds) or another function name.
+    /// Refuses a recorded operation that is not the step being replayed: a child workflow start or a recorded wait (each
+    /// names another workflow; the mismatch then names both kinds) or another function name.
     /// </summary>
     protected static void ThrowIfNotTheStep(
         string workflowId, int functionId, string functionName, string? recordedName, string? recordedChildWorkflowId)
     {
         if (recordedChildWorkflowId is not null)
             throw new Exceptions.DbosUnexpectedStepException(workflowId, functionId,
-                $"{functionName} ({WorkflowDao.StepKind})", $"{recordedName} ({WorkflowDao.ChildStartKind})");
+                $"{functionName} ({WorkflowDao.StepKind})",
+                $"{recordedName} ({(RecordedWait.IsWait(recordedName, recordedChildWorkflowId) ? RecordedWait.Kind : WorkflowDao.ChildStartKind)})");
         if (!string.Equals(functionName, recordedName, StringComparison.Ordinal))
             throw new Exceptions.DbosUnexpectedStepException(workflowId, functionId, functionName, recordedName ?? string.Empty);
     }

@@ -86,6 +86,9 @@ public sealed class DbosInvocationInterceptor : IInterceptor
         if (returnType == typeof(Task))
             return (Task)task;
 
+        if (returnType == typeof(ValueTask))
+            return new ValueTask(task);
+
         if (returnType == typeof(Task<object?>))
             return task;
 

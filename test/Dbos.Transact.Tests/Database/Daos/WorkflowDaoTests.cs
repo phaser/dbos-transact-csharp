@@ -1,4 +1,5 @@
 using Dbos.Transact.Database;
+using Dbos.Transact.Database.Daos;
 using Dbos.Transact.Workflow;
 using Dbos.Transact.Workflow.Internal;
 
@@ -164,6 +165,63 @@ internal static class WorkflowDaoTests
 
     private static async Task<List<string>> ListIdsWhereAsync(SystemDatabase db, ListWorkflowsInput input) =>
         (await db.ListWorkflowsAsync(input)).Select(w => w.WorkflowId!).Order(StringComparer.Ordinal).ToList();
+
+    // A recorded wait's read (issue #109): the parent's fence, and the operation at the function ID when there is one.
+    public static async Task AWaitRecordReadGivesTheParentsFenceAndTheOperationAtItsId(SystemDatabase db, WorkflowDao dao)
+    {
+        Assert.Equal(new WaitRecordRead(null, null, false), await dao.ReadWaitRecordAsync("parent", 0));
+
+        var token = (await db.InitWorkflowStatusAsync(Pending("parent"), 100, false, false)).OwnerXid;
+        Assert.Equal(new WaitRecordRead("PENDING", token, false), await dao.ReadWaitRecordAsync("parent", 0));
+
+        var record = new StepResult("parent", 0, "DBOS.getResult", Output: "out", ChildWorkflowId: "child", Serialization: "codec");
+        Assert.True(await dao.InsertWaitRecordAsync(record, token, 1, 2));
+
+        Assert.Equal(new WaitRecordRead("PENDING", token, true, "DBOS.getResult", "out", null, "child", "codec"),
+            await dao.ReadWaitRecordAsync("parent", 0));
+        Assert.Equal(new WaitRecordRead("PENDING", token, false), await dao.ReadWaitRecordAsync("parent", 1));
+    }
+
+    // A recorded wait's poll (issue #109): the parent's fence, left-joined to the awaited row, which may be missing.
+    public static async Task AWaitPollGivesTheParentsFenceAndTheAwaitedRow(SystemDatabase db, WorkflowDao dao)
+    {
+        Assert.Equal(new WaitPollRead(null, null), await dao.ReadWaitPollAsync("parent", "child"));
+
+        var token = (await db.InitWorkflowStatusAsync(Pending("parent"), 100, false, false)).OwnerXid;
+        Assert.Equal(new WaitPollRead("PENDING", token), await dao.ReadWaitPollAsync("parent", "child"));
+
+        var childToken = (await db.InitWorkflowStatusAsync(Pending("child") with { Serialization = "codec" }, 100, false, false)).OwnerXid;
+        Assert.Equal(new WaitPollRead("PENDING", token, "PENDING", null, null, "codec", childToken),
+            await dao.ReadWaitPollAsync("parent", "child"));
+
+        await db.RecordWorkflowOutputAsync("child", "out", childToken);
+        var ended = await dao.ReadWaitPollAsync("parent", "child");
+        Assert.Equal(("PENDING", token, "SUCCESS", "out", null, "codec"),
+            (ended.ParentStatus, ended.ParentOwnerXid, ended.ChildStatus, ended.ChildOutput, ended.ChildError, ended.ChildSerialization));
+    }
+
+    // A recorded wait is inserted only while its parent is PENDING under the wait's token (any token for a wait
+    // without one), and only once: the first write stays.
+    public static async Task AWaitRecordIsInsertedOnlyUnderItsParentsFenceAndOnlyOnce(
+        SystemDatabase db, WorkflowDao dao, Func<string, WorkflowState, Task> setStoredState)
+    {
+        var token = (await db.InitWorkflowStatusAsync(Pending("parent"), 100, false, false)).OwnerXid;
+        StepResult Wait(int id, string output) => new("parent", id, "DBOS.getResult", Output: output, ChildWorkflowId: "child");
+
+        Assert.False(await dao.InsertWaitRecordAsync(Wait(0, "first"), "a-later-execution", 1, 2));
+        Assert.False((await dao.ReadWaitRecordAsync("parent", 0)).Found);
+
+        Assert.True(await dao.InsertWaitRecordAsync(Wait(0, "first"), token, 1, 2));
+        Assert.False(await dao.InsertWaitRecordAsync(Wait(0, "second"), token, 1, 2));
+        Assert.Equal("first", (await dao.ReadWaitRecordAsync("parent", 0)).Output);
+
+        Assert.True(await dao.InsertWaitRecordAsync(Wait(1, "untokened"), null, 1, 2));
+
+        await setStoredState("parent", WorkflowState.Cancelled);
+        Assert.False(await dao.InsertWaitRecordAsync(Wait(2, "late"), token, 1, 2));
+        Assert.False(await dao.InsertWaitRecordAsync(Wait(2, "late"), null, 1, 2));
+        Assert.False((await dao.ReadWaitRecordAsync("parent", 2)).Found);
+    }
 
     private static async Task SeedAsync(SystemDatabase db, Func<string, WorkflowState, Task> setStoredState)
     {

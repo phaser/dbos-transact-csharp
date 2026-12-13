@@ -111,6 +111,12 @@ public sealed class DbosContext
     /// </summary>
     public int GetAndIncrementFunctionId() => Interlocked.Increment(ref _functionId) - 1;
 
+    /// <summary>
+    /// Takes <paramref name="count" /> consecutive function IDs at once and returns the first: no other flow of the body
+    /// takes an ID between them (a proxy call's start and wait, issue #109).
+    /// </summary>
+    internal int ReserveFunctionIds(int count) => Interlocked.Add(ref _functionId, count) - count;
+
     public void SetStepFunctionId(int functionId) => _stepFunctionId.Value = functionId;
     public void ResetStepFunctionId() => _stepFunctionId.Value = null;
 
