@@ -334,6 +334,9 @@ file static class DbosTestScenarios
     public static Task AResumeReturnsAQueuedWorkflowToItsOwnQueue(Func<DbosBuilder> newBuilder) =>
         AResumedWorkflowRunsWithoutARelaunch(newBuilder, startQueue: "resume-own-queue", resumeQueue: null, "resume-own-queue");
 
+    public static Task AResumeMovesAQueuedWorkflowToTheQueueItNames(Func<DbosBuilder> newBuilder) =>
+        AResumedWorkflowRunsWithoutARelaunch(newBuilder, startQueue: "resume-left-queue", resumeQueue: "resume-moved-queue", "resume-moved-queue");
+
     private static int FreePort()
     {
         using var probe = new TcpListener(IPAddress.Loopback, 0);
@@ -554,6 +557,7 @@ public sealed class PostgresDbosTests : IClassFixture<PostgresFixture>, IAsyncLi
     [Fact] public Task AResumeRunsADirectlyStartedWorkflowOnTheInternalQueue() => DbosTestScenarios.AResumeRunsADirectlyStartedWorkflowOnTheInternalQueue(NewBuilder);
     [Fact] public Task AResumeRunsADirectlyStartedWorkflowOnTheQueueItNames() => DbosTestScenarios.AResumeRunsADirectlyStartedWorkflowOnTheQueueItNames(NewBuilder);
     [Fact] public Task AResumeReturnsAQueuedWorkflowToItsOwnQueue() => DbosTestScenarios.AResumeReturnsAQueuedWorkflowToItsOwnQueue(NewBuilder);
+    [Fact] public Task AResumeMovesAQueuedWorkflowToTheQueueItNames() => DbosTestScenarios.AResumeMovesAQueuedWorkflowToTheQueueItNames(NewBuilder);
 }
 
 // ── SQLite ────────────────────────────────────────────────────────────────────
@@ -620,4 +624,5 @@ public sealed class SqliteDbosTests : IAsyncLifetime, IDisposable
     [Fact] public Task AResumeRunsADirectlyStartedWorkflowOnTheInternalQueue() => DbosTestScenarios.AResumeRunsADirectlyStartedWorkflowOnTheInternalQueue(NewBuilder);
     [Fact] public Task AResumeRunsADirectlyStartedWorkflowOnTheQueueItNames() => DbosTestScenarios.AResumeRunsADirectlyStartedWorkflowOnTheQueueItNames(NewBuilder);
     [Fact] public Task AResumeReturnsAQueuedWorkflowToItsOwnQueue() => DbosTestScenarios.AResumeReturnsAQueuedWorkflowToItsOwnQueue(NewBuilder);
+    [Fact] public Task AResumeMovesAQueuedWorkflowToTheQueueItNames() => DbosTestScenarios.AResumeMovesAQueuedWorkflowToTheQueueItNames(NewBuilder);
 }
