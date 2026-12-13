@@ -2050,9 +2050,10 @@ file static class ChildWorkflowScenarios
         Assert.Equal([Started(0, $"{parentId}-0"), Waited(1, $"{parentId}-0")], await OperationsOf(restarted.Dbos, parentId));
     }
 
-    // F3: the record is written only under the body's token: a parent whose token another execution took just before
-    // the write throws DbosWorkflowOwnershipLostException, and nothing is recorded.
-    public static async Task AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing(ChildWorkflowDialect dialect)
+    // F3: the record is written only under the body's token, and a refused write reads the parent's fence: a parent whose
+    // token another execution took just before the write throws DbosWorkflowOwnershipLostException, one cancelled just
+    // before it DbosWorkflowCancelledException, and nothing is recorded.
+    public static async Task AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing(ChildWorkflowDialect dialect, string by)
     {
         var parentId = NewId("parent");
         var outcome = Signal<int>();
@@ -2069,11 +2070,14 @@ file static class ChildWorkflowScenarios
                 throw;
             }
             return "ended";
-        }, db => db.WaitRecordBeforeWrite = (_, _) => TakeTheTokenAsync(dialect, parentId));
+        }, db => db.WaitRecordBeforeWrite = (_, _) => by == "token"
+            ? TakeTheTokenAsync(dialect, parentId)
+            : dialect.Execute("UPDATE {T}workflow_status SET status = 'CANCELLED', owner_xid = NULL WHERE workflow_uuid = @Id", [("Id", parentId)]));
         await StartParent(process.Dbos, options: new StartWorkflowOptions(parentId));
 
-        var lost = await Assert.ThrowsAsync<DbosWorkflowOwnershipLostException>(() => outcome.Task.WaitAsync(Wait));
-        Assert.Equal(parentId, lost.WorkflowId);
+        var thrown = await Assert.ThrowsAnyAsync<Exception>(() => outcome.Task.WaitAsync(Wait));
+        Assert.Equal(by == "token" ? typeof(DbosWorkflowOwnershipLostException) : typeof(DbosWorkflowCancelledException), thrown.GetType());
+        Assert.Equal(parentId, WorkflowIdOf(thrown));
         Assert.Equal([Started(0, $"{parentId}-0")], await OperationsOf(process.Dbos, parentId));
     }
 
@@ -2124,8 +2128,9 @@ file static class ChildWorkflowScenarios
 
     // ── D: during the wait ────────────────────────────────────────────────────
 
-    // D1 (D109-2): a wait on a held child ends, with nothing recorded, on the caller's token; on its parent's cancel or
-    // lost token, read at its next poll; and at its parent's deadline on its clock. Its delays are cut to the time
+    // D1 (D109-2): a wait on a held child ends, with nothing recorded, on the caller's token; on its parent's cancel, lost
+    // token or other end (a row no longer PENDING, its token kept), read at its next poll; and at its parent's deadline
+    // on its clock. Its delays are cut to the time
     // left: two of the poll interval, then the half interval left. At the deadline it cancels the parent while the
     // parent holds its token; when that cancel changes nothing (the token was taken, or the parent was cancelled, just
     // before it), it reads the parent again, and that read gives the end.
@@ -2183,6 +2188,10 @@ file static class ChildWorkflowScenarios
                     await TakeTheTokenAsync(dialect, parentId);
                     clock.Advance(Poll);
                     break;
+                case "ended":
+                    await dialect.Execute("UPDATE {T}workflow_status SET status = 'ERROR' WHERE workflow_uuid = @Id", [("Id", parentId)]);
+                    clock.Advance(Poll);
+                    break;
                 default: // the deadline is 2.5 s away: two delays of the poll interval, then one cut to the 0.5 s left
                     clock.Advance(Poll);
                     await clock.WhenArmedAsync().WaitAsync(Wait);
@@ -2201,7 +2210,7 @@ file static class ChildWorkflowScenarios
             else
             {
                 Assert.Equal(
-                    by is "token" or "deadline-token" ? typeof(DbosWorkflowOwnershipLostException) : typeof(DbosWorkflowCancelledException),
+                    by is "token" or "ended" or "deadline-token" ? typeof(DbosWorkflowOwnershipLostException) : typeof(DbosWorkflowCancelledException),
                     thrown.GetType());
                 Assert.Equal(parentId, WorkflowIdOf(thrown));
             }
@@ -2316,6 +2325,10 @@ file static class ChildWorkflowScenarios
         for (var i = 0; i < 3; i++)
         {
             var reads = log.Statements.Count;
+            // While its clock stands still the wait reads nothing: ten round trips of the test's own see no read of it.
+            for (var k = 0; k < 10; k++)
+                await dialect.Scalar("SELECT 1", []);
+            Assert.Equal(reads, log.Statements.Count);
             clock.Advance(Poll);
             await clock.WhenArmedAsync().WaitAsync(Wait);
             Assert.Equal(reads + 1, log.Statements.Count);
@@ -2472,16 +2485,17 @@ file static class ChildWorkflowScenarios
 
         Assert.Equal("refused", await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
         Assert.Equal((parentId, 1), (refused!.WorkflowId, refused.StepId));
+        // Each name says its kind (and a wait its awaited ID when only those differ), whichever side meets which.
+        var wait = $"{ChildNames.GetResult} (a recorded wait)";
         var (attempted, recorded) = meets switch
         {
-            "step-at-wait" => (nameof(IChildTestSteps.AddOneAsync), ChildNames.GetResult),
-            "start-at-wait" => (ChildNames.Child, ChildNames.GetResult),
-            "other-target" => (ChildNames.GetResult, ChildNames.GetResult),
-            "wait-at-step" => (ChildNames.GetResult, nameof(IChildTestSteps.AwaitInAStepAsync)),
-            _ => (ChildNames.GetResult, ChildNames.Child),
+            "step-at-wait" => ($"{nameof(IChildTestSteps.AddOneAsync)} (a step)", wait),
+            "start-at-wait" => ($"{ChildNames.Child} (a child workflow start)", wait),
+            "other-target" => ($"{ChildNames.GetResult} (a recorded wait of {otherId})", $"{ChildNames.GetResult} (a recorded wait of {parentId}-0)"),
+            "wait-at-step" => (wait, $"{nameof(IChildTestSteps.AwaitInAStepAsync)} (a step)"),
+            _ => (wait, $"{ChildNames.Child} (a child workflow start)"),
         };
-        Assert.StartsWith(attempted, refused.AttemptedName, StringComparison.Ordinal);
-        Assert.StartsWith(recorded, refused.RecordedName, StringComparison.Ordinal);
+        Assert.Equal((attempted, recorded), (refused.AttemptedName, refused.RecordedName));
         Assert.Equal(1, counters.Entries($"{parentId}-0"));
     }
 
@@ -2522,14 +2536,14 @@ file static class ChildWorkflowScenarios
 
     // ── N: the missing row (D109-7) ───────────────────────────────────────────
 
-    // N1: a recorded wait on a handle that a child start gave (live, or attached by the replay of the start) ends with
-    // DbosNonExistentWorkflowException naming the child when the child's row is gone, and records that end; the replay
-    // gives it again.
+    // N1: a recorded wait on a handle that a child start gave (live, or attached by the replay of the start), and a
+    // proxy call's wait, end with DbosNonExistentWorkflowException naming the child when the child's row is gone, and
+    // record that end; the replay gives it again.
     public static async Task AMissingChildRowEndsARecordedWaitOnItsStartsHandle(ChildWorkflowDialect dialect, string handle)
     {
         var executorId = NewExecutorId();
         var hold = Signal();
-        var counters = new ChildCounters { Hold = handle == "live" ? hold : null };
+        var counters = new ChildCounters { Hold = handle is "live" or "proxy" ? hold : null };
         var started = Signal<string>();
         var gate = Signal();
         async Task<string> Body(ParentContext c, int n)
@@ -2546,10 +2560,39 @@ file static class ChildWorkflowScenarios
                 return $"{ex.WorkflowId} missing";
             }
         }
+        static async Task<string> ProxyBody(ParentContext c, int n)
+        {
+            try
+            {
+                return $"{await c.Children.ChildAsync(n)}";
+            }
+            catch (DbosNonExistentWorkflowException ex)
+            {
+                return $"{ex.WorkflowId} missing";
+            }
+        }
         try
         {
             string parentId;
-            if (handle == "live")
+            if (handle == "proxy")
+            {
+                // The call's wait reads the held child's row, then waits for its next poll on the clock; the row goes
+                // away before that poll.
+                var givenId = NewId("parent");
+                var childId = $"{givenId}-0";
+                var clock = new ManualClock(DateTimeOffset.UtcNow);
+                var first = Signal<string>();
+                var stopping = RunUntilHeldAndStopAsync(
+                    dialect, executorId, counters, async (c, n) => first.TrySetResult(await ProxyBody(c, n)), db => db.Clock = clock,
+                    new StartWorkflowOptions(givenId));
+                await counters.Entered(childId).WaitAsync(Wait);
+                await clock.WhenArmedAsync().WaitAsync(Wait);
+                await DeleteRowAsync(dialect, childId);
+                await DriveAsync(clock, first.Task);
+                parentId = await stopping;
+                Assert.Equal($"{childId} missing", await first.Task);
+            }
+            else if (handle == "live")
             {
                 var first = Signal<string>();
                 var stopping = RunUntilHeldAndStopAsync(dialect, executorId, counters, async (c, n) => first.TrySetResult(await Body(c, n)));
@@ -2569,7 +2612,7 @@ file static class ChildWorkflowScenarios
                 gate.TrySetResult();
             }
 
-            await using var restarted = await LaunchAsync(dialect, executorId, counters, Body);
+            await using var restarted = await LaunchAsync(dialect, executorId, counters, handle == "proxy" ? ProxyBody : Body);
 
             Assert.Equal($"{parentId}-0 missing", await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
             Assert.Equal([Started(0, $"{parentId}-0"), Waited(1, $"{parentId}-0")], await OperationsOf(restarted.Dbos, parentId));
@@ -2608,9 +2651,10 @@ file static class ChildWorkflowScenarios
     // ── P: the proxy call (D109-6) ────────────────────────────────────────────
 
     // P1: a [Workflow] method called through the proxy in a body starts its child at N and waits for it at N+1, and
-    // gives the child's durable value in each return shape: T of Task<T> and ValueTask<T> (a portable record decoded
-    // and coerced to its declared type too), nothing for void, Task and ValueTask. Each child body runs once.
-    public static async Task AProxyCallStartsItsChildAndGivesItsValueInEachReturnShape(ChildWorkflowDialect dialect)
+    // gives the child's durable value in each return shape: T of Task<T> and ValueTask<T> (a record too), nothing for
+    // void, Task and ValueTask. Each child body runs once. With the portable serializer the children's rows decode to
+    // JSON values, which the call coerces to the method's return type.
+    public static async Task AProxyCallStartsItsChildAndGivesItsValueInEachReturnShape(ChildWorkflowDialect dialect, string serializer)
     {
         var counters = new ChildCounters();
         var parentId = NewId("parent");
@@ -2623,7 +2667,7 @@ file static class ChildWorkflowScenarios
             await c.Shapes.ValueTaskAsync(5);
             var p = await c.Shapes.PortableAsync(6);
             return $"{a}|{b}|{p}";
-        });
+        }, serializer == "portable" ? DbosPortableSerializer.Instance : null);
         // The portable record's round trip outside any body: what the proxy call is held to.
         var direct = await process.Dbos.StartWorkflowAsync<ShapeValue>(ChildNames.ShapePortable, ChildNames.ShapeClass, null, [7]);
         Assert.Equal(new ShapeValue(7, "value 7"), await process.Dbos.GetResultAsync<ShapeValue>(direct.WorkflowId).WaitAsync(Wait));
@@ -2636,6 +2680,9 @@ file static class ChildWorkflowScenarios
             names.SelectMany((name, k) => new[] { Started(2 * k, $"{parentId}-{2 * k}", name), Waited((2 * k) + 1, $"{parentId}-{2 * k}") }),
             await OperationsOf(process.Dbos, parentId));
         Assert.All(Enumerable.Range(0, names.Length), k => Assert.Equal(1, counters.Entries($"{parentId}-{2 * k}")));
+        if (serializer == "portable")
+            Assert.Equal(DbosPortableSerializer.SerializerName, await dialect.Scalar(
+                "SELECT serialization FROM {T}workflow_status WHERE workflow_uuid = @Id", [("Id", $"{parentId}-10")]));
     }
 
     // P2: proxy calls in concurrent flows of one body each take a pair of IDs at once: no other call's start or wait
@@ -3043,10 +3090,10 @@ public sealed class PostgresDbosExecutorChildWorkflowTests : IClassFixture<Postg
     [Theory, InlineData("error"), InlineData("dead-lettered"), InlineData("error-without-payload")] public Task AFailedChildsEndIsRecordedAndReplayed(string end) => ChildWorkflowScenarios.AFailedChildsEndIsRecordedAndReplayed(_dialect, end);
     [Fact] public Task AnEndedChildInAParentPastItsDeadlineRecordsNothing() => ChildWorkflowScenarios.AnEndedChildInAParentPastItsDeadlineRecordsNothing(_dialect);
     [Theory, InlineData("cancel"), InlineData("deadline"), InlineData("token")] public Task AReplayOfARecordedWaitIsFencedByItsParent(string by) => ChildWorkflowScenarios.AReplayOfARecordedWaitIsFencedByItsParent(_dialect, by);
-    [Fact] public Task AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing() => ChildWorkflowScenarios.AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing(_dialect);
+    [Theory, InlineData("token"), InlineData("cancel")] public Task AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing(string by) => ChildWorkflowScenarios.AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing(_dialect, by);
     [Fact] public Task ALostReplyOfTheWaitsWriteReturnsTheRecordedEnd() => ChildWorkflowScenarios.ALostReplyOfTheWaitsWriteReturnsTheRecordedEnd(_dialect);
     [Fact] public Task ARacersStepAtTheWaitsIdIsRefused() => ChildWorkflowScenarios.ARacersStepAtTheWaitsIdIsRefused(_dialect);
-    [Theory, InlineData("caller"), InlineData("cancel"), InlineData("token"), InlineData("deadline"), InlineData("deadline-token"), InlineData("deadline-cancelled")] public Task AWaitEndsOnItsCallersTokenOrItsParentsEndAndRecordsNothing(string by) => ChildWorkflowScenarios.AWaitEndsOnItsCallersTokenOrItsParentsEndAndRecordsNothing(_dialect, by);
+    [Theory, InlineData("caller"), InlineData("cancel"), InlineData("token"), InlineData("ended"), InlineData("deadline"), InlineData("deadline-token"), InlineData("deadline-cancelled")] public Task AWaitEndsOnItsCallersTokenOrItsParentsEndAndRecordsNothing(string by) => ChildWorkflowScenarios.AWaitEndsOnItsCallersTokenOrItsParentsEndAndRecordsNothing(_dialect, by);
     [Fact] public Task ALiveTransientIsRethrownUnrecordedAndTheRecoveryRecordsTheEnd() => ChildWorkflowScenarios.ALiveTransientIsRethrownUnrecordedAndTheRecoveryRecordsTheEnd(_dialect);
     [Fact] public Task AStaleLiveTransientIsIgnoredAndTheWaitGetsTheLaterEnd() => ChildWorkflowScenarios.AStaleLiveTransientIsIgnoredAndTheWaitGetsTheLaterEnd(_dialect);
     [Theory, InlineData("client"), InlineData("shared-instance"), InlineData("other-instance")] public Task AWaitOnAnotherIssuersHandleIsNotRecorded(string issuer) => ChildWorkflowScenarios.AWaitOnAnotherIssuersHandleIsNotRecorded(_dialect, issuer);
@@ -3054,9 +3101,9 @@ public sealed class PostgresDbosExecutorChildWorkflowTests : IClassFixture<Postg
     [Fact] public Task AWaitOutsideABodyOrInAStepIsNotRecorded() => ChildWorkflowScenarios.AWaitOutsideABodyOrInAStepIsNotRecorded(_dialect);
     [Theory, InlineData("step-at-wait"), InlineData("start-at-wait"), InlineData("other-target"), InlineData("wait-at-step"), InlineData("wait-at-start")] public Task AReplayThatMeetsAnotherOperationAtAWaitsIdIsRefused(string meets) => ChildWorkflowScenarios.AReplayThatMeetsAnotherOperationAtAWaitsIdIsRefused(_dialect, meets);
     [Theory, InlineData("reverse"), InlineData("when-all")] public Task WaitsTakeTheirIdsInTheirCallOrder(string how) => ChildWorkflowScenarios.WaitsTakeTheirIdsInTheirCallOrder(_dialect, how);
-    [Theory, InlineData("live"), InlineData("attached")] public Task AMissingChildRowEndsARecordedWaitOnItsStartsHandle(string handle) => ChildWorkflowScenarios.AMissingChildRowEndsARecordedWaitOnItsStartsHandle(_dialect, handle);
+    [Theory, InlineData("live"), InlineData("attached"), InlineData("proxy")] public Task AMissingChildRowEndsARecordedWaitOnItsStartsHandle(string handle) => ChildWorkflowScenarios.AMissingChildRowEndsARecordedWaitOnItsStartsHandle(_dialect, handle);
     [Fact] public Task AWaitByIdOfAMissingRowKeepsPollingUntilTheRowComes() => ChildWorkflowScenarios.AWaitByIdOfAMissingRowKeepsPollingUntilTheRowComes(_dialect);
-    [Fact] public Task AProxyCallStartsItsChildAndGivesItsValueInEachReturnShape() => ChildWorkflowScenarios.AProxyCallStartsItsChildAndGivesItsValueInEachReturnShape(_dialect);
+    [Theory, InlineData("default"), InlineData("portable")] public Task AProxyCallStartsItsChildAndGivesItsValueInEachReturnShape(string serializer) => ChildWorkflowScenarios.AProxyCallStartsItsChildAndGivesItsValueInEachReturnShape(_dialect, serializer);
     [Fact] public Task ProxyCallsInConcurrentFlowsTakeUnsplitPairsOfIds() => ChildWorkflowScenarios.ProxyCallsInConcurrentFlowsTakeUnsplitPairsOfIds(_dialect);
     [Fact] public Task AProxyCallsChildRunsOnceAcrossARestart() => ChildWorkflowScenarios.AProxyCallsChildRunsOnceAcrossARestart(_dialect);
     [Fact] public Task AProxyCallKeepsItsWaitsIdWhenItsStartIsRefused() => ChildWorkflowScenarios.AProxyCallKeepsItsWaitsIdWhenItsStartIsRefused(_dialect);
@@ -3177,18 +3224,18 @@ public sealed class SqliteDbosExecutorChildWorkflowTests : IAsyncLifetime, IDisp
     [Theory, InlineData("error"), InlineData("dead-lettered"), InlineData("error-without-payload")] public Task AFailedChildsEndIsRecordedAndReplayed(string end) => ChildWorkflowScenarios.AFailedChildsEndIsRecordedAndReplayed(_dialect, end);
     [Fact] public Task AnEndedChildInAParentPastItsDeadlineRecordsNothing() => ChildWorkflowScenarios.AnEndedChildInAParentPastItsDeadlineRecordsNothing(_dialect);
     [Theory, InlineData("cancel"), InlineData("deadline"), InlineData("token")] public Task AReplayOfARecordedWaitIsFencedByItsParent(string by) => ChildWorkflowScenarios.AReplayOfARecordedWaitIsFencedByItsParent(_dialect, by);
-    [Fact] public Task AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing() => ChildWorkflowScenarios.AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing(_dialect);
+    [Theory, InlineData("token"), InlineData("cancel")] public Task AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing(string by) => ChildWorkflowScenarios.AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing(_dialect, by);
     [Fact] public Task ALostReplyOfTheWaitsWriteReturnsTheRecordedEnd() => ChildWorkflowScenarios.ALostReplyOfTheWaitsWriteReturnsTheRecordedEnd(_dialect);
     [Fact] public Task ARacersStepAtTheWaitsIdIsRefused() => ChildWorkflowScenarios.ARacersStepAtTheWaitsIdIsRefused(_dialect);
-    [Theory, InlineData("caller"), InlineData("cancel"), InlineData("token"), InlineData("deadline"), InlineData("deadline-token"), InlineData("deadline-cancelled")] public Task AWaitEndsOnItsCallersTokenOrItsParentsEndAndRecordsNothing(string by) => ChildWorkflowScenarios.AWaitEndsOnItsCallersTokenOrItsParentsEndAndRecordsNothing(_dialect, by);
+    [Theory, InlineData("caller"), InlineData("cancel"), InlineData("token"), InlineData("ended"), InlineData("deadline"), InlineData("deadline-token"), InlineData("deadline-cancelled")] public Task AWaitEndsOnItsCallersTokenOrItsParentsEndAndRecordsNothing(string by) => ChildWorkflowScenarios.AWaitEndsOnItsCallersTokenOrItsParentsEndAndRecordsNothing(_dialect, by);
     [Theory, InlineData("client"), InlineData("shared-instance"), InlineData("other-instance")] public Task AWaitOnAnotherIssuersHandleIsNotRecorded(string issuer) => ChildWorkflowScenarios.AWaitOnAnotherIssuersHandleIsNotRecorded(_dialect, issuer);
     [Fact] public Task ARetrieveAndAResultByIdInABodyAreRecorded() => ChildWorkflowScenarios.ARetrieveAndAResultByIdInABodyAreRecorded(_dialect);
     [Fact] public Task AWaitOutsideABodyOrInAStepIsNotRecorded() => ChildWorkflowScenarios.AWaitOutsideABodyOrInAStepIsNotRecorded(_dialect);
     [Theory, InlineData("step-at-wait"), InlineData("start-at-wait"), InlineData("other-target"), InlineData("wait-at-step"), InlineData("wait-at-start")] public Task AReplayThatMeetsAnotherOperationAtAWaitsIdIsRefused(string meets) => ChildWorkflowScenarios.AReplayThatMeetsAnotherOperationAtAWaitsIdIsRefused(_dialect, meets);
     [Theory, InlineData("reverse"), InlineData("when-all")] public Task WaitsTakeTheirIdsInTheirCallOrder(string how) => ChildWorkflowScenarios.WaitsTakeTheirIdsInTheirCallOrder(_dialect, how);
-    [Theory, InlineData("live"), InlineData("attached")] public Task AMissingChildRowEndsARecordedWaitOnItsStartsHandle(string handle) => ChildWorkflowScenarios.AMissingChildRowEndsARecordedWaitOnItsStartsHandle(_dialect, handle);
+    [Theory, InlineData("live"), InlineData("attached"), InlineData("proxy")] public Task AMissingChildRowEndsARecordedWaitOnItsStartsHandle(string handle) => ChildWorkflowScenarios.AMissingChildRowEndsARecordedWaitOnItsStartsHandle(_dialect, handle);
     [Fact] public Task AWaitByIdOfAMissingRowKeepsPollingUntilTheRowComes() => ChildWorkflowScenarios.AWaitByIdOfAMissingRowKeepsPollingUntilTheRowComes(_dialect);
-    [Fact] public Task AProxyCallStartsItsChildAndGivesItsValueInEachReturnShape() => ChildWorkflowScenarios.AProxyCallStartsItsChildAndGivesItsValueInEachReturnShape(_dialect);
+    [Theory, InlineData("default"), InlineData("portable")] public Task AProxyCallStartsItsChildAndGivesItsValueInEachReturnShape(string serializer) => ChildWorkflowScenarios.AProxyCallStartsItsChildAndGivesItsValueInEachReturnShape(_dialect, serializer);
     [Fact] public Task ProxyCallsInConcurrentFlowsTakeUnsplitPairsOfIds() => ChildWorkflowScenarios.ProxyCallsInConcurrentFlowsTakeUnsplitPairsOfIds(_dialect);
     [Fact] public Task AProxyCallsChildRunsOnceAcrossARestart() => ChildWorkflowScenarios.AProxyCallsChildRunsOnceAcrossARestart(_dialect);
     [Fact] public Task AProxyCallKeepsItsWaitsIdWhenItsStartIsRefused() => ChildWorkflowScenarios.AProxyCallKeepsItsWaitsIdWhenItsStartIsRefused(_dialect);
