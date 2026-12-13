@@ -101,9 +101,10 @@ wait and the proxy call; cancel cascades and the repair of stuck children come i
   legacy NULL); ERROR without a payload, CANCELLED, dead-lettered and a missing row as a fixed JSON with no
   serialization name (NULL). Since an output or an error always names its reader, NULL marks only these ends, and a
   custom serializer of any name is never taken for one (an earlier draft used the name `dbos-wait-end`, which a custom
-  serializer could carry). A missing row ends only a recorded wait on a
-  child start's handle (`DbosNonExistentWorkflowException`); a retrieved handle and a wait by ID keep polling, as Java's
-  `failIfMissing`.
+  serializer could carry). The JSON's `workflowId` must equal the row's checked awaited ID: an end for no workflow or
+  another one is refused (`InvalidOperationException`, D110-9), never given as a typed end for the wrong ID. A missing
+  row ends only a recorded wait on a child start's handle and a proxy call's wait (`DbosNonExistentWorkflowException`);
+  a retrieved handle and a wait by ID keep polling, as Java's `failIfMissing`.
 - **Kinds** (pair encoding, `RecordedWait`, the one encoder and decoder): a step is (any name, no child ID), a child
   start (its workflow name, a child ID), a wait (`DBOS.getResult`, a child ID). The step check, the start's replay
   and the wait's replay each refuse the other kinds with `DbosUnexpectedStepException`; the wait's replay also
@@ -112,10 +113,11 @@ wait and the proxy call; cancel cascades and the repair of stuck children come i
   the start at N, the wait at N+1, which stays the call's when the start is refused. The value is coerced
   (`ArgumentCoercion`) to `T` of `Task<T>` / `ValueTask<T>`, none for `void` / `Task` / `ValueTask`. In a step:
   `InvalidOperationException`; outside a body or through another instance: `NotSupportedException`, unchanged, also
-  in a step (the instance is checked first). The call's `CancellationToken` is the caller's: its slot in the child's
-  inputs is null, the child's body gets `CancellationToken.None` live (reflection's default for a null) and recovered
+  in a step (the instance is checked first). The call's `CancellationToken` is the caller's, the first parameter of
+  exactly that type (`DbosInvocationInterceptor`); every slot of exactly that type in the child's inputs is null, and
+  the child's body gets `CancellationToken.None` there live (reflection's default for a null) and recovered
   (`DecodeInputs` maps a null for a `CancellationToken` parameter to None, on every path); a plain start of such a
-  workflow still fails to serialize a token (#123). The
+  workflow still fails to serialize a token with the default serializer (#123; a custom serializer decides). The
   interceptor wraps a non-generic `ValueTask`, and a workflow's `ValueTask` results are unwrapped (before, the task
   object itself was taken as the value).
 

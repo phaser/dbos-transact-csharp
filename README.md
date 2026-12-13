@@ -258,16 +258,18 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   record is written in one statement, only while the parent is `PENDING` under its token; a write whose reply was lost
   returns the end recorded. Each poll is one statement, once a second; the last delay before the deadline is cut to
   the time left.
-- **A missing row.** A recorded wait on a handle from a child start throws `DbosNonExistentWorkflowException`
-  (recorded) when the child's row is gone. Every other wait keeps polling, as before: the row may come later.
+- **A missing row.** A recorded wait on a handle from a child start, and the wait of a proxy call (below), throw
+  `DbosNonExistentWorkflowException` (recorded) when the child's row is gone. Every other recorded wait keeps polling,
+  as before: the row may come later.
 - **The child's transient race.** When a child that runs in this process lets out the transient
   `DbosWorkflowExecutionConflictException` (above), a recorded wait on its handle rethrows it unrecorded while the
   child's row is still `PENDING` under the run this process admitted; the parent then stays `PENDING` for its
   recovery, whose replay waits again. A row that a newer run claimed is waited for to its end.
 - **Not recorded:** a wait outside a body or in a step (unchanged); a wait on a handle of a `DbosClient` (also one on
   the same system database) or of another DBOS instance, which takes no function ID; a handle class of your own;
-  a database fault that outlasts the retries. These waits work as before: a handle whose workflow runs in this
-  process awaits its task, and the others poll the row.
+  a database fault that outlasts the retries. These waits work as before: the handle that a start returned while it
+  runs the workflow in this process awaits that run's task, and every other handle polls the row, also for a workflow
+  that runs here (a handle from `RetrieveWorkflow` or `ResumeWorkflowAsync`, for one).
 - **The proxy call (changed).** A `[Workflow]` method called through its proxy in a body of the instance that
   registered it starts the workflow as a child at the next function ID N and waits for it, recorded at N+1. Both IDs
   are taken at once, so concurrent flows of the body never split them, and N+1 stays the call's even when the start is
@@ -276,10 +278,12 @@ For a full walkthrough see [`docs/raw/csharp-programming-guide.md`](docs/raw/csh
   `NotSupportedException` before. In a step it throws `InvalidOperationException` (a step can run more than once);
   outside a body, or through another instance (also in a step), it still throws `NotSupportedException`. A
   `CancellationToken` argument of the call is the caller's only: it can end the call's start and wait, never the
-  child. The child's inputs hold null for it, and its body gets `CancellationToken.None`, also when it is recovered
-  (stored inputs with null for a `CancellationToken` parameter now give `CancellationToken.None` on every path). A
-  start of such a workflow with `StartWorkflowAsync`, also in a body, still throws `NotSupportedException` when given
-  a token, as before: no serializer takes one (issue #123). A `[Workflow]` method that returns `ValueTask` or
+  child. With more than one such parameter, the first one is the call's token. The child's inputs hold null for every
+  parameter of exactly type `CancellationToken`, and its body gets `CancellationToken.None` there, also when it is
+  recovered (stored inputs with null for a `CancellationToken` parameter now give `CancellationToken.None` on every
+  path). A start of such a workflow with `StartWorkflowAsync`, also in a body, still throws `NotSupportedException`
+  when given a token, as before, with the default serializer, which cannot write one (issue #123); a serializer of
+  your own, set in the options, decides for itself. A `[Workflow]` method that returns `ValueTask` or
   `ValueTask<T>` now has its task awaited and its value recorded, in every start (before, the task object itself was
   taken as the value).
 - **Limits of the wait.** Its stored form is provisional: it may change before a release, so rows written by `main`

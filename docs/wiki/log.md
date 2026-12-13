@@ -362,5 +362,10 @@ Each entry follows this format:
     cancel.
   - **A NULL serialization marks the ends without a payload**: no serializer name is reserved, so no custom serializer
     is refused for its name.
-  - **A proxy call's CancellationToken is the caller's**: the child's inputs hold null for it and its body gets
-    `CancellationToken.None`, live and recovered. A plain start of such a workflow still fails (#123).
+  - **A proxy call's CancellationToken is the caller's** (the first parameter of exactly that type): the child's
+    inputs hold null in every such slot and its body gets `CancellationToken.None`, live and recovered. A plain start
+    of such a workflow still fails with the default serializer (#123).
+  - **An end without a payload names its workflow**: the JSON's `workflowId` must equal the row's awaited ID, else the
+    record is refused (D110-9).
+  - **Which waits poll**: outside the recorded scope, only the handle that a start returned while it runs the workflow
+    here awaits its task; retrieved and resumed handles poll, also for a workflow that runs here.
