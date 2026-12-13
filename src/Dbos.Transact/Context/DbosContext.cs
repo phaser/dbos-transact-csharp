@@ -17,7 +17,10 @@ public sealed class DbosContext
 
     private readonly string? _workflowId;
     private int _functionId;
-    private int? _stepFunctionId;
+    // Flow-local: the step that the current flow of the body runs, if any. Flows of one body that run at the same time
+    // share this context (and its function IDs), but a step marks only its own flow, so a sibling flow outside the step
+    // is not "in a step".
+    private readonly AsyncLocal<int?> _stepFunctionId = new();
     private readonly WorkflowInfo? _parent;
     private readonly TimeSpan? _timeout;
     private readonly DateTimeOffset? _deadline;
@@ -60,13 +63,15 @@ public sealed class DbosContext
         NextDeadline = other.NextDeadline;
         _workflowId = other._workflowId;
         _functionId = functionId ?? other._functionId;
-        _stepFunctionId = other._stepFunctionId;
+        _stepFunctionId.Value = other._stepFunctionId.Value;
         _parent = other._parent;
         _timeout = other._timeout;
         _deadline = other._deadline;
         _serialization = other._serialization;
         OwnerXid = other.OwnerXid;
         RowSerializer = other.RowSerializer;
+        DeadlineEpochMs = other.DeadlineEpochMs;
+        Executor = other.Executor;
     }
 
     /// <summary>
@@ -81,17 +86,33 @@ public sealed class DbosContext
     /// </summary>
     internal Json.IDbosSerializer? RowSerializer { get; init; }
 
+    /// <summary>
+    /// The deadline of the workflow row this execution runs, as its start or claim admitted it: a child started without
+    /// a timeout or deadline of its own takes it. Null outside an execution or without a deadline.
+    /// </summary>
+    internal long? DeadlineEpochMs { get; init; }
+
+    /// <summary>
+    /// The executor that runs this execution. Only a start through that executor is a child start of it; a start through
+    /// another DBOS instance from this body starts an unrelated workflow. Null outside an execution.
+    /// </summary>
+    internal Execution.DbosExecutor? Executor { get; init; }
+
     public bool IsInWorkflow => _workflowId != null;
-    public bool IsInStep => _stepFunctionId.HasValue;
+    public bool IsInStep => _stepFunctionId.Value.HasValue;
 
     public string? WorkflowId => _workflowId;
-    public int? StepId => _stepFunctionId;
+    public int? StepId => _stepFunctionId.Value;
     public int CurrentFunctionId => _functionId;
 
-    public int GetAndIncrementFunctionId() => _functionId++;
+    /// <summary>
+    /// Takes the next function ID. Atomic: flows of one body that run at the same time (siblings started without an
+    /// await in between) each take their own.
+    /// </summary>
+    public int GetAndIncrementFunctionId() => Interlocked.Increment(ref _functionId) - 1;
 
-    public void SetStepFunctionId(int functionId) => _stepFunctionId = functionId;
-    public void ResetStepFunctionId() => _stepFunctionId = null;
+    public void SetStepFunctionId(int functionId) => _stepFunctionId.Value = functionId;
+    public void ResetStepFunctionId() => _stepFunctionId.Value = null;
 
     public WorkflowInfo? Parent => _parent;
     public TimeSpan? Timeout => _timeout;

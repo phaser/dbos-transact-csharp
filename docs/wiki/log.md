@@ -282,3 +282,41 @@ Each entry follows this format:
 - **Notes**:
   - **NULL-safe, compare-first increment**: `recovery_attempts` is nullable in both schemas. `LEAST(NULL + 1, cap)` gave the cap on Postgres (a dead-letter on the first claim), `MIN(NULL + 1, cap)` kept NULL on SQLite, and `+ 1` on a stored `BIGINT` maximum threw 22003 on Postgres, rolling back the whole poll. All four counter writes (both claims, both init DAOs) now use `RecoveryAttemptCount.IncrementedSql`: NULL counts as 0, and a count at or past the cap becomes the cap with nothing added.
   - **A later start reports the limit as unknown**: a start that finds the row dead-lettered already (plain or stale flagged) throws with `IsMaxRetriesKnown` false, as the wait does; only the write that dead-letters reports its limit.
+
+### 2026-12-12 — Port Decision Capture (child workflows, part 1)
+
+- **Source/Trigger**: Issue #107, child workflows part 1 (a start in a workflow body is recorded in its parent), and its design review (DC-1, DC-2/N6, DC-3, DC-6, DC-9, DC-13).
+- **Pages created**: `concepts/child-workflows.md`.
+- **Pages updated**: `concepts/workflow-recovery.md` (child starts are fenced now), `index.md` (new row, counts, date).
+- **Notes**:
+  - **Rules once, statements per dialect**: `WorkflowDao.StartChildWorkflowAsync` holds the fence → slot → insert → record order; each dialect gives a `ChildStartSession`.
+  - **Divergence from Java, on purpose**: a found dead-lettered child is attached, not refused; the end comes at the wait.
+  - **0.2.x rows**: a start took no function ID before, so recovered 0.2.x parents are shifted by one; `main` must not be released before a compatibility gate. Tests replay rows captured from a 0.2.4 executor.
+  - **Flow-local step marker**: `DbosContext` is shared by the flows of a body, so the step marker became an `AsyncLocal`; function IDs are taken with `Interlocked`.
+
+### 2026-12-12 — Port Decision Capture (child workflows, part 1, review D108-11..17)
+
+- **Source/Trigger**: The reviewer's findings D108-11..17 on the pull request of issue #107, with the manager's conditions.
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (the call's checks, the constraint reads and bounded retry, recorded deduplication fields, deadlines and the child's context, the `string[]` pitfall). `index.md` unchanged: no page added, its date is current.
+- **Notes**:
+  - **A vanished conflict is not a refusal**: under READ COMMITTED the row that kept the insert out can be gone at the next read; the start inserts again (bounded) and never records a deduplication refusal it did not see.
+  - **Disposal**: the session base owns the connection and transaction, and closes the connection in its own `finally`.
+
+### 2026-12-12 — Port Decision Capture (child workflows, part 1, review D108-18..21)
+
+- **Source/Trigger**: The reviewer's findings D108-18..21 on the pull request of issue #107, with the manager's ruling on D108-19.
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (one read of both keys, the transient race, the claim's capped deadline, the top-level timeout follow-up corrected). `index.md` unchanged: no page added.
+- **Notes**:
+  - **One snapshot for both keys**: under READ COMMITTED, two reads can see a row with the child's ID appear between them, holding the deduplication ID; one statement with the ID first cannot.
+  - **A race between two statements is transient**: database retries first, then the parent stays PENDING for its recovery; it never ends a parent in ERROR.
+  - **The claim's deadline is capped for every queued workflow**: a deadline past `DateTimeOffset.MaxValue` could not be read back, and the claimed workflow stayed PENDING.
+
+### 2026-12-12 — Port Decision Capture (child workflows, part 1, review D108-22..23)
+
+- **Source/Trigger**: The reviewer's findings D108-22 and D108-23 on the pull request of issue #107.
+- **Pages created**: —
+- **Pages updated**: `concepts/child-workflows.md` (a step lets the transient race out; what a waiter does). `index.md` unchanged: no page added.
+- **Notes**:
+  - **A step must not checkpoint the transient race**: its recorded error replays without the flag, so the recovered workflow would end in ERROR.

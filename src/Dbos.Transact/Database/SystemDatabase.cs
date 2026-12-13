@@ -15,11 +15,41 @@ namespace Dbos.Transact.Database;
 /// </summary>
 public abstract class SystemDatabase : IAsyncDisposable
 {
-    private const int MaxRetries = 3;
+    internal const int MaxRetries = 3;
     private const long BaseRetryDelayMs = 100;
 
     // Polling interval for AwaitWorkflowResultAsync — matches Java's getResultPollingIntervalMs.
     private static readonly TimeSpan AwaitPollInterval = TimeSpan.FromMilliseconds(1000);
+
+    /// <summary>
+    /// Test seam: runs once per child start, before its first transaction (its function ID is taken, nothing is read or
+    /// written yet).
+    /// </summary>
+    internal Func<CancellationToken, Task>? ChildStartBeforeTransaction { get; set; }
+
+    /// <summary>
+    /// Test seam: runs inside a child start's transaction, after both writes and before the commit. A throw rolls the
+    /// start back.
+    /// </summary>
+    internal Func<CancellationToken, Task>? ChildStartBeforeCommit { get; set; }
+
+    /// <summary>
+    /// Test seam: runs after a child start's commit, inside the retried operation: a retryable throw plays a commit
+    /// whose acknowledgement was lost.
+    /// </summary>
+    internal Func<CancellationToken, Task>? ChildStartAfterCommit { get; set; }
+
+    /// <summary>
+    /// Test seam: runs inside a child start's transaction before each attempt to insert the child (with the attempt's
+    /// number, from 1).
+    /// </summary>
+    internal Func<int, CancellationToken, Task>? ChildStartBeforeInsert { get; set; }
+
+    /// <summary>
+    /// Test seam: runs inside a child start's transaction after each attempt to insert the child, before the reads that
+    /// tell what kept it out (with the attempt's number, from 1).
+    /// </summary>
+    internal Func<int, CancellationToken, Task>? ChildStartAfterInsert { get; set; }
 
     protected abstract WorkflowDao WorkflowDao { get; }
     protected abstract StepsDao StepsDao { get; }
@@ -57,6 +87,40 @@ public abstract class SystemDatabase : IAsyncDisposable
         DbRetryAsync(
             c => WorkflowDao.InitWorkflowStatusAsync(initStatus, maxRetries, isRecoveryRequest, isDequeuedRequest, c),
             ct);
+
+    /// <summary>
+    /// Starts a child workflow of <paramref name="parent" /> and records the start in it, in one transaction (see
+    /// <see cref="WorkflowDao.StartChildWorkflowAsync" />). A retryable fault, also one after the commit (a lost
+    /// acknowledgement), runs the whole start again with the same <paramref name="ownerXid" />: the retry finds its own
+    /// committed start and returns it as one this call runs.
+    /// </summary>
+    public Task<ChildStartResult> StartChildWorkflowAsync(
+        WorkflowStatusInternal initStatus,
+        ChildStartParent parent,
+        string ownerXid,
+        CancellationToken ct = default)
+    {
+        return ChildStartBeforeTransaction is { } beforeTransaction ? HeldAsync(beforeTransaction) : StartAsync();
+
+        async Task<ChildStartResult> HeldAsync(Func<CancellationToken, Task> hold)
+        {
+            await hold(ct).ConfigureAwait(false);
+            return await StartAsync().ConfigureAwait(false);
+        }
+
+        Task<ChildStartResult> StartAsync() =>
+            DbRetryAsync(async c =>
+            {
+                var seams = ChildStartBeforeCommit is null && ChildStartBeforeInsert is null && ChildStartAfterInsert is null
+                    ? null
+                    : new ChildStartSeams(ChildStartBeforeCommit, ChildStartBeforeInsert, ChildStartAfterInsert);
+                var result = await WorkflowDao.StartChildWorkflowAsync(initStatus, parent, ownerXid, seams, c)
+                    .ConfigureAwait(false);
+                if (ChildStartAfterCommit is { } afterCommit)
+                    await afterCommit(c).ConfigureAwait(false);
+                return result;
+            }, ct);
+    }
 
     /// <summary>
     /// Decides whether the execution that claimed <paramref name="workflowId" /> with <paramref name="ownerXid" /> may
@@ -356,6 +420,10 @@ public abstract class SystemDatabase : IAsyncDisposable
     /// </summary>
     protected virtual bool IsRetryable(Exception exception) => false;
 
+    // A dialect's transient faults, and a child start's race between two statements (WorkflowDao.StartChildWorkflowAsync).
+    private bool IsTransient(Exception exception) =>
+        exception is DbosWorkflowExecutionConflictException { IsTransient: true } || IsRetryable(exception);
+
     private async Task<T> DbRetryAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken ct)
     {
         for (int attempt = 1; ; attempt++)
@@ -364,7 +432,7 @@ public abstract class SystemDatabase : IAsyncDisposable
             {
                 return await operation(ct).ConfigureAwait(false);
             }
-            catch (Exception ex) when (attempt < MaxRetries && IsRetryable(ex))
+            catch (Exception ex) when (attempt < MaxRetries && IsTransient(ex))
             {
                 long delayMs = (long)(BaseRetryDelayMs * Math.Pow(2, attempt - 1));
                 await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);
@@ -381,7 +449,7 @@ public abstract class SystemDatabase : IAsyncDisposable
                 await operation(ct).ConfigureAwait(false);
                 return;
             }
-            catch (Exception ex) when (attempt < MaxRetries && IsRetryable(ex))
+            catch (Exception ex) when (attempt < MaxRetries && IsTransient(ex))
             {
                 long delayMs = (long)(BaseRetryDelayMs * Math.Pow(2, attempt - 1));
                 await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);

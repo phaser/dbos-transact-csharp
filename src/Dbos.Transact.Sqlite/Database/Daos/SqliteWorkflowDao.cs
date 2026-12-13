@@ -351,7 +351,11 @@ public sealed class SqliteWorkflowDao : WorkflowDao
             }
         }
 
-        sql.Append(input.SortDesc == false ? " ORDER BY created_at ASC" : " ORDER BY created_at DESC");
+        // The workflow ID breaks ties of created_at, in the same direction, so that pages of the same list never repeat or
+        // skip a row; rows with different created_at keep their order.
+        sql.Append(input.SortDesc == false
+            ? " ORDER BY created_at ASC, workflow_uuid ASC"
+            : " ORDER BY created_at DESC, workflow_uuid DESC");
 
         if (input.Limit.HasValue)
         {
@@ -453,20 +457,73 @@ public sealed class SqliteWorkflowDao : WorkflowDao
         serialization AS Serialization
         """;
 
+    // The insert of a new status row, shared by a start and a child start: PENDING under the owner token, or ENQUEUED
+    // (DELAYED with a delay) with a queue, with no attempt counted for a queued row. INSERT OR IGNORE: a row with the ID,
+    // or one that holds the deduplication ID on the queue (the unique index), leaves the insert undone and is not touched.
+    internal const string StatusInsertSql = """
+        INSERT OR IGNORE INTO workflow_status (
+            workflow_uuid, status, inputs,
+            name, class_name, config_name,
+            queue_name, deduplication_id, priority, queue_partition_key, delay_until_epoch_ms,
+            authenticated_user, assumed_role, authenticated_roles,
+            executor_id, application_version, application_id,
+            created_at, updated_at, recovery_attempts,
+            workflow_timeout_ms, workflow_deadline_epoch_ms,
+            parent_workflow_id, owner_xid, serialization
+        ) VALUES (
+            @WorkflowId, @Status, @Inputs,
+            @WorkflowName, @ClassName, @InstanceName,
+            @QueueName, @DeduplicationId, @Priority, @QueuePartitionKey, @DelayUntilEpochMs,
+            @AuthenticatedUser, @AssumedRole, @AuthenticatedRoles,
+            @ExecutorId, @AppVersion, @AppId,
+            @Now, @Now, @RecoveryAttempts,
+            @TimeoutMs, @DeadlineEpochMs,
+            @ParentWorkflowId, @OwnerXid, @Serialization
+        )
+        """;
+
+    internal static object StatusInsertParameters(WorkflowStatusInternal initStatus, string ownerXid, long now)
+    {
+        var state = initStatus.QueueName is null
+            ? WorkflowState.Pending
+            : initStatus.Delay is null ? WorkflowState.Enqueued : WorkflowState.Delayed;
+        return new
+        {
+            WorkflowId = initStatus.WorkflowId,
+            Status = state.ToDbString(),
+            Inputs = initStatus.Inputs,
+            WorkflowName = initStatus.WorkflowName,
+            ClassName = initStatus.ClassName,
+            InstanceName = initStatus.InstanceName,
+            QueueName = initStatus.QueueName,
+            DeduplicationId = initStatus.DeduplicationId,
+            Priority = initStatus.Priority ?? 0,
+            QueuePartitionKey = initStatus.QueuePartitionKey,
+            DelayUntilEpochMs = initStatus.DelayMs.HasValue ? now + initStatus.DelayMs.Value : (long?)null,
+            AuthenticatedUser = initStatus.AuthenticatedUser,
+            AssumedRole = initStatus.AssumedRole,
+            AuthenticatedRoles = initStatus.AuthenticatedRoles is not null
+                ? System.Text.Json.JsonSerializer.Serialize(initStatus.AuthenticatedRoles)
+                : null,
+            ExecutorId = initStatus.ExecutorId,
+            AppVersion = initStatus.AppVersion,
+            AppId = initStatus.AppId,
+            Now = now,
+            RecoveryAttempts = state is WorkflowState.Enqueued or WorkflowState.Delayed ? 0 : 1,
+            TimeoutMs = initStatus.TimeoutMs,
+            DeadlineEpochMs = initStatus.DeadlineEpochMs,
+            ParentWorkflowId = initStatus.ParentWorkflowId,
+            OwnerXid = ownerXid,
+            Serialization = initStatus.Serialization,
+        };
+    }
+
     public override async Task<WorkflowInitResult> InitWorkflowStatusAsync(
         WorkflowStatusInternal initStatus, int maxRetries, bool isRecoveryRequest, bool isDequeuedRequest, CancellationToken ct = default)
     {
         var ownerXid = Guid.NewGuid().ToString();
-        var state = initStatus.QueueName is null
-            ? WorkflowState.Pending
-            : initStatus.Delay is null ? WorkflowState.Enqueued : WorkflowState.Delayed;
-        var recoveryAttempts = state is WorkflowState.Enqueued or WorkflowState.Delayed ? 0 : 1;
         var incrementAttempts = isRecoveryRequest || isDequeuedRequest;
-        var authenticatedRolesJson = initStatus.AuthenticatedRoles is not null
-            ? System.Text.Json.JsonSerializer.Serialize(initStatus.AuthenticatedRoles)
-            : null;
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var delayUntilEpochMs = initStatus.DelayMs.HasValue ? now + initStatus.DelayMs.Value : (long?)null;
 
         await using var connection = _connectionFactory();
         await connection.OpenAsync(ct);
@@ -479,55 +536,8 @@ public sealed class SqliteWorkflowDao : WorkflowDao
 
         try
         {
-            const string insertSql = """
-                INSERT OR IGNORE INTO workflow_status (
-                    workflow_uuid, status, inputs,
-                    name, class_name, config_name,
-                    queue_name, deduplication_id, priority, queue_partition_key, delay_until_epoch_ms,
-                    authenticated_user, assumed_role, authenticated_roles,
-                    executor_id, application_version, application_id,
-                    created_at, updated_at, recovery_attempts,
-                    workflow_timeout_ms, workflow_deadline_epoch_ms,
-                    parent_workflow_id, owner_xid, serialization
-                ) VALUES (
-                    @WorkflowId, @Status, @Inputs,
-                    @WorkflowName, @ClassName, @InstanceName,
-                    @QueueName, @DeduplicationId, @Priority, @QueuePartitionKey, @DelayUntilEpochMs,
-                    @AuthenticatedUser, @AssumedRole, @AuthenticatedRoles,
-                    @ExecutorId, @AppVersion, @AppId,
-                    @Now, @Now, @RecoveryAttempts,
-                    @TimeoutMs, @DeadlineEpochMs,
-                    @ParentWorkflowId, @OwnerXid, @Serialization
-                )
-                """;
-
-            await connection.ExecuteAsync(new CommandDefinition(insertSql, new
-            {
-                WorkflowId = initStatus.WorkflowId,
-                Status = state.ToDbString(),
-                Inputs = initStatus.Inputs,
-                WorkflowName = initStatus.WorkflowName,
-                ClassName = initStatus.ClassName,
-                InstanceName = initStatus.InstanceName,
-                QueueName = initStatus.QueueName,
-                DeduplicationId = initStatus.DeduplicationId,
-                Priority = initStatus.Priority ?? 0,
-                QueuePartitionKey = initStatus.QueuePartitionKey,
-                DelayUntilEpochMs = delayUntilEpochMs,
-                AuthenticatedUser = initStatus.AuthenticatedUser,
-                AssumedRole = initStatus.AssumedRole,
-                AuthenticatedRoles = authenticatedRolesJson,
-                ExecutorId = initStatus.ExecutorId,
-                AppVersion = initStatus.AppVersion,
-                AppId = initStatus.AppId,
-                Now = now,
-                RecoveryAttempts = recoveryAttempts,
-                TimeoutMs = initStatus.TimeoutMs,
-                DeadlineEpochMs = initStatus.DeadlineEpochMs,
-                ParentWorkflowId = initStatus.ParentWorkflowId,
-                OwnerXid = ownerXid,
-                Serialization = initStatus.Serialization,
-            }, transaction: tx, cancellationToken: ct));
+            await connection.ExecuteAsync(new CommandDefinition(
+                StatusInsertSql, StatusInsertParameters(initStatus, ownerXid, now), transaction: tx, cancellationToken: ct));
 
             var selectSql = $"SELECT {InitResultColumns} FROM workflow_status WHERE workflow_uuid = @WorkflowId";
             var row = await connection.QuerySingleOrDefaultAsync<InitResultRow>(
@@ -652,6 +662,24 @@ public sealed class SqliteWorkflowDao : WorkflowDao
 
     public override Task<IReadOnlyList<WorkflowAggregateRow>> GetWorkflowAggregatesAsync(GetWorkflowAggregatesInput input, CancellationToken ct = default) =>
         throw new NotImplementedException();
+
+    // An immediate transaction, as a start: it takes the database's write lock at its BEGIN, so no other writer (a cancel,
+    // a recovery, a claim of the parent) runs between the fence and the commit.
+    protected override async Task<ChildStartSession> BeginChildStartAsync(CancellationToken ct)
+    {
+        var connection = _connectionFactory();
+        try
+        {
+            await connection.OpenAsync(ct);
+            var tx = connection.BeginTransaction(System.Data.IsolationLevel.Serializable);
+            return new SqliteChildStartSession(connection, tx);
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+    }
 
     public override Task RecordChildWorkflowAsync(IDbConnection connection, string workflowId, int functionId, string childWorkflowId, string? serialization, CancellationToken ct = default) =>
         throw new NotImplementedException();

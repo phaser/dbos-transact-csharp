@@ -34,4 +34,11 @@ public sealed class PostgresQueuesDaoTests : IClassFixture<PostgresFixture>, IAs
         await using var db = OpenDb();
         await QueuesDaoTests.AClaimMatchesItsRowAmong1024RegisteredWorkflows(db);
     }
+
+    [Fact]
+    public async Task AClaimStopsADeadlineAtTheLastOneADateTimeOffsetHolds()
+    {
+        await using var db = OpenDb();
+        await QueuesDaoTests.AClaimStopsADeadlineAtTheLastOneADateTimeOffsetHolds(db);
+    }
 }

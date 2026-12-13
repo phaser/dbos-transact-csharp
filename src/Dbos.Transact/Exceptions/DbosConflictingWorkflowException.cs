@@ -13,4 +13,15 @@ public sealed class DbosConflictingWorkflowException : DbosException
     {
         WorkflowId = workflowId;
     }
+
+    // A refusal that a parent recorded, rebuilt for its replay with the message it had.
+    private DbosConflictingWorkflowException(string workflowId, string message, bool recorded)
+        : base(message)
+    {
+        _ = recorded;
+        WorkflowId = workflowId;
+    }
+
+    internal static DbosConflictingWorkflowException Recorded(string workflowId, string message) =>
+        new(workflowId, message, recorded: true);
 }

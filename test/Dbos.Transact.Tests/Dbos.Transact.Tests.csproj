@@ -7,6 +7,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Rows that a 0.2.4 executor wrote, captured by tools/capture-0.2.x-child-rows; read as data by the child-workflow tests. -->
+    <EmbeddedResource Include="Fixtures/ChildWorkflows/*.json" LogicalName="ChildWorkflows/%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="coverlet.collector" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="xunit" />

@@ -225,9 +225,11 @@ public sealed class SqliteQueuesDao : QueuesDao
                    recovery_attempts = {RecoveryAttemptCount.IncrementedSql("recovery_attempts", "1")},
                    started_at_epoch_ms = @Now,
                    workflow_deadline_epoch_ms = CASE
-                       WHEN workflow_timeout_ms IS NOT NULL AND workflow_deadline_epoch_ms IS NULL
-                       THEN @Now + workflow_timeout_ms
-                       ELSE workflow_deadline_epoch_ms
+                       WHEN workflow_timeout_ms IS NULL OR workflow_deadline_epoch_ms IS NOT NULL
+                       THEN workflow_deadline_epoch_ms
+                       WHEN workflow_timeout_ms > @LatestDeadline - @Now
+                       THEN @LatestDeadline
+                       ELSE @Now + workflow_timeout_ms
                    END
              WHERE workflow_uuid = @WorkflowId AND status = @Enqueued
             """;
@@ -246,6 +248,8 @@ public sealed class SqliteQueuesDao : QueuesDao
                 ExecutorId = executorId,
                 OwnerXid = ownerXid,
                 Now = now,
+                // The last deadline the executor can read back (a DateTimeOffset), also for a timeout near its maximum.
+                LatestDeadline = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds(),
                 WorkflowId = id,
             }, transaction: tx, cancellationToken: ct)).ConfigureAwait(false);
             if (claimed == 1)

@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Not part of Dbos.Transact.slnx: it builds against a checkout of an old release (DbosOldTree), not this tree.
+    See README.md for how to run it.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(DbosOldTree)/src/Dbos.Transact/Dbos.Transact.csproj" />
+    <ProjectReference Include="$(DbosOldTree)/src/Dbos.Transact.Postgres/Dbos.Transact.Postgres.csproj" />
+    <ProjectReference Include="$(DbosOldTree)/src/Dbos.Transact.Sqlite/Dbos.Transact.Sqlite.csproj" />
+  </ItemGroup>
+
+  <Target Name="RequireOldTree" BeforeTargets="CollectPackageReferences;ResolveProjectReferences">
+    <Error Condition="'$(DbosOldTree)' == '' Or !Exists('$(DbosOldTree)/src/Dbos.Transact/Dbos.Transact.csproj')"
+           Text="Set DbosOldTree to a checkout of the release to capture (git worktree add &lt;dir&gt; v0.2.4); see README.md." />
+  </Target>
+
+</Project>
