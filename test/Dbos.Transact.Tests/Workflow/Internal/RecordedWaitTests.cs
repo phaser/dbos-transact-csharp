@@ -17,6 +17,9 @@ public sealed class RecordedWaitTests
         ["cancelled"] = new WaitEnd(WaitEndKind.Cancelled, "child"),
         ["dead-lettered"] = new WaitEnd(WaitEndKind.DeadLettered, "child"),
         ["missing"] = new WaitEnd(WaitEndKind.Missing, "child"),
+        // A serializer of any name, the one that the ends without a payload had before (D110-4) included.
+        ["output of a serializer named dbos-wait-end"] = new WaitEnd(WaitEndKind.Success, "child", "\"out\"", "dbos-wait-end"),
+        ["error of a serializer named dbos-wait-end"] = new WaitEnd(WaitEndKind.Error, "child", "err", "dbos-wait-end"),
     };
 
     public static TheoryData<string> EndNames() => [.. Ends.Keys];
@@ -71,6 +74,20 @@ public sealed class RecordedWaitTests
     [InlineData(null, "child", false)]
     public void AWaitIsItsNameWithAnAwaitedWorkflow(string? functionName, string? childWorkflowId, bool isWait) =>
         Assert.Equal(isWait, RecordedWait.IsWait(functionName, childWorkflowId));
+
+    // A record with no serialization name holds one of the ends without a payload (D110-4): one that holds none is
+    // refused, not read as a value or an error.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("not json")]
+    [InlineData("{\"end\":\"later\",\"workflowId\":\"child\"}")]
+    public void ARecordWithoutASerializationNameAndNoReadableEndIsRefused(string? error)
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() => RecordedWait.Decode("parent", 3, "child",
+            new WaitRecordRead("PENDING", "t", true, RecordedWait.FunctionName, Output: "\"out\"", Error: error, ChildWorkflowId: "child")));
+
+        Assert.StartsWith("The wait recorded at 3 of workflow parent has ", ex.Message, StringComparison.Ordinal);
+    }
 
     private static WaitRecordRead RowOf(StepResult record) => new(
         "PENDING", "t", true, record.FunctionName, record.Output, record.Error, record.ChildWorkflowId, record.Serialization);

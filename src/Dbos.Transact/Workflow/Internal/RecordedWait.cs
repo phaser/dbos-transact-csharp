@@ -18,8 +18,9 @@ namespace Dbos.Transact.Workflow.Internal;
 /// <item>A returned or failed workflow: its row's output or error as stored, with the name of the serializer that reads
 /// it (the row's own, or the configured one for a row stored without one, frozen at the wait).</item>
 /// <item>Every other end (cancelled, dead-lettered, an error without a payload, a missing row): a fixed JSON object in
-/// the error column, <c>{"end":…,"workflowId":…}</c>, under the serialization name <see cref="EndCodec" />; no
-/// configured serializer reads or writes it.</item>
+/// the error column, <c>{"end":…,"workflowId":…}</c>, with no serialization name (NULL). An output or an error always
+/// names the serializer that reads it, so a NULL name marks these ends, and no serializer, whatever its name, is taken
+/// for one; no configured serializer reads or writes them.</item>
 /// </list>
 /// </summary>
 internal static class RecordedWait
@@ -29,9 +30,6 @@ internal static class RecordedWait
 
     /// <summary>The kind named in a mismatch at a recorded wait's function ID.</summary>
     public const string Kind = "a recorded wait";
-
-    /// <summary>The serialization name of a recorded end that is not an output or an error.</summary>
-    internal const string EndCodec = "dbos-wait-end";
 
     /// <summary>Whether an operation row is a recorded wait: its name, and an awaited ID.</summary>
     public static bool IsWait(string? functionName, string? childWorkflowId) =>
@@ -46,7 +44,7 @@ internal static class RecordedWait
             Error: end.Payload, ChildWorkflowId: end.WorkflowId, Serialization: end.Codec),
         _ => new StepResult(parentWorkflowId, functionId, FunctionName,
             Error: JsonSerializer.Serialize(new EndRecord(EndName(end.Kind), end.WorkflowId)),
-            ChildWorkflowId: end.WorkflowId, Serialization: EndCodec),
+            ChildWorkflowId: end.WorkflowId, Serialization: null),
     };
 
     /// <summary>
@@ -65,10 +63,20 @@ internal static class RecordedWait
             throw new DbosUnexpectedStepException(parentWorkflowId, functionId,
                 $"{FunctionName} ({Kind} of {targetWorkflowId})", $"{FunctionName} ({Kind} of {row.ChildWorkflowId})");
 
-        if (string.Equals(row.Serialization, EndCodec, StringComparison.Ordinal))
+        if (row.Serialization is null)
         {
-            var record = JsonSerializer.Deserialize<EndRecord>(row.Error ?? "null")
-                ?? throw new InvalidOperationException($"The wait recorded at {functionId} of workflow {parentWorkflowId} has no end.");
+            EndRecord? record;
+            try
+            {
+                record = JsonSerializer.Deserialize<EndRecord>(row.Error ?? "null");
+            }
+            catch (JsonException ex)
+            {
+                throw new InvalidOperationException(
+                    $"The wait recorded at {functionId} of workflow {parentWorkflowId} has an unreadable end.", ex);
+            }
+            if (record is null)
+                throw new InvalidOperationException($"The wait recorded at {functionId} of workflow {parentWorkflowId} has no end.");
             return new WaitEnd(EndKind(record.End, parentWorkflowId, functionId), record.WorkflowId);
         }
         return row.Error is not null

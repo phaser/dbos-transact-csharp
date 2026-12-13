@@ -1969,6 +1969,62 @@ file static class ChildWorkflowScenarios
         Assert.Equal([Started(0, childId), Waited(1, childId)], await OperationsOf(restarted.Dbos, parentId));
     }
 
+    // R4 (D110-4): an awaited row stored without a serialization name, as rows were before the name existed, native or
+    // portable, a value or an error: a wait in a body reads it with the configured serializer, and its replay after a
+    // restart with the other serializer configured, the row gone, gives the same end. Only the outcome is pinned, not
+    // the record's stored form.
+    public static async Task ALegacyRowsEndReadsTheSameAfterTheSerializerChanges(ChildWorkflowDialect dialect, string serializer, string end)
+    {
+        IDbosSerializer? before = serializer == "portable" ? DbosPortableSerializer.Instance : null;
+        IDbosSerializer? after = serializer == "portable" ? null : DbosPortableSerializer.Instance;
+        var counters = new ChildCounters();
+        string awaitedId;
+        await using (var writer = await LaunchAsync(dialect, NewExecutorId(), counters, (_, _) => Task.FromResult("unused"), before))
+        {
+            var awaited = await writer.Dbos.StartWorkflowAsync<int>(ChildNames.Child, ChildNames.ChildClass, null, [end == "value" ? 7 : -7]);
+            awaitedId = awaited.WorkflowId;
+            Assert.Equal(end == "error", await Record.ExceptionAsync(() => awaited.GetResultAsync().WaitAsync(Wait)) is not null);
+        }
+        Assert.Equal(serializer == "portable" ? DbosPortableSerializer.SerializerName : DbosJsonSerializer.Instance.Name,
+            await dialect.Scalar("SELECT serialization FROM {T}workflow_status WHERE workflow_uuid = @Id", [("Id", awaitedId)]));
+        await dialect.Execute("UPDATE {T}workflow_status SET serialization = NULL WHERE workflow_uuid = @Id", [("Id", awaitedId)]);
+
+        static async Task<string> ReadEndAsync(Dbos dbos, string workflowId)
+        {
+            try
+            {
+                return $"value {await dbos.GetResultAsync<int>(workflowId)}";
+            }
+            catch (Exception ex) when (ex is not DbosWorkflowCancelledException and not DbosWorkflowOwnershipLostException)
+            {
+                return $"{ex.GetType().Name}: {ex.Message}";
+            }
+        }
+
+        var executorId = NewExecutorId();
+        var seen = Signal<string>();
+        var never = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        string parentId;
+        await using (var waiting = await LaunchAsync(dialect, executorId, counters, async (c, _) =>
+        {
+            seen.TrySetResult(await ReadEndAsync(c.Dbos, awaitedId));
+            return await never.Task;
+        }, before))
+        {
+            parentId = (await StartParent(waiting.Dbos)).WorkflowId;
+            await seen.Task.WaitAsync(Wait);
+        }
+        await DeleteRowAsync(dialect, awaitedId);
+
+        await using var restarted = await LaunchAsync(dialect, executorId, counters, (c, _) => ReadEndAsync(c.Dbos, awaitedId), after);
+
+        Assert.Equal(await seen.Task, await restarted.Dbos.GetResultAsync<string>(parentId).WaitAsync(Wait));
+        if (end == "value")
+            Assert.Equal("value 70", await seen.Task);
+        else
+            Assert.Contains("the child refuses -7", await seen.Task, StringComparison.Ordinal);
+    }
+
     // ── F: the parent's fence and deadline come first (D109-2) ────────────────
 
     // F1: a wait whose child has ended, in a parent past its deadline on the waits' clock, cancels the parent (it still
@@ -3163,6 +3219,7 @@ public sealed class PostgresDbosExecutorChildWorkflowTests : IClassFixture<Postg
     [Theory, InlineData("rewritten"), InlineData("deleted")] public Task AReplayReturnsTheRecordedEndAfterTheChildsRowChanged(string change) => ChildWorkflowScenarios.AReplayReturnsTheRecordedEndAfterTheChildsRowChanged(_dialect, change);
     [Fact] public Task ACancelledChildsEndIsRecordedAndReplayedAfterItsResume() => ChildWorkflowScenarios.ACancelledChildsEndIsRecordedAndReplayedAfterItsResume(_dialect);
     [Theory, InlineData("error"), InlineData("dead-lettered"), InlineData("error-without-payload")] public Task AFailedChildsEndIsRecordedAndReplayed(string end) => ChildWorkflowScenarios.AFailedChildsEndIsRecordedAndReplayed(_dialect, end);
+    [Theory, InlineData("native", "value"), InlineData("native", "error"), InlineData("portable", "value"), InlineData("portable", "error")] public Task ALegacyRowsEndReadsTheSameAfterTheSerializerChanges(string serializer, string end) => ChildWorkflowScenarios.ALegacyRowsEndReadsTheSameAfterTheSerializerChanges(_dialect, serializer, end);
     [Fact] public Task AnEndedChildInAParentPastItsDeadlineRecordsNothing() => ChildWorkflowScenarios.AnEndedChildInAParentPastItsDeadlineRecordsNothing(_dialect);
     [Theory, InlineData("cancel"), InlineData("deadline"), InlineData("token")] public Task AReplayOfARecordedWaitIsFencedByItsParent(string by) => ChildWorkflowScenarios.AReplayOfARecordedWaitIsFencedByItsParent(_dialect, by);
     [Theory, InlineData("token"), InlineData("cancel")] public Task AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing(string by) => ChildWorkflowScenarios.AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing(_dialect, by);
@@ -3298,6 +3355,7 @@ public sealed class SqliteDbosExecutorChildWorkflowTests : IAsyncLifetime, IDisp
     [Theory, InlineData("rewritten"), InlineData("deleted")] public Task AReplayReturnsTheRecordedEndAfterTheChildsRowChanged(string change) => ChildWorkflowScenarios.AReplayReturnsTheRecordedEndAfterTheChildsRowChanged(_dialect, change);
     [Fact] public Task ACancelledChildsEndIsRecordedAndReplayedAfterItsResume() => ChildWorkflowScenarios.ACancelledChildsEndIsRecordedAndReplayedAfterItsResume(_dialect);
     [Theory, InlineData("error"), InlineData("dead-lettered"), InlineData("error-without-payload")] public Task AFailedChildsEndIsRecordedAndReplayed(string end) => ChildWorkflowScenarios.AFailedChildsEndIsRecordedAndReplayed(_dialect, end);
+    [Theory, InlineData("native", "value"), InlineData("native", "error"), InlineData("portable", "value"), InlineData("portable", "error")] public Task ALegacyRowsEndReadsTheSameAfterTheSerializerChanges(string serializer, string end) => ChildWorkflowScenarios.ALegacyRowsEndReadsTheSameAfterTheSerializerChanges(_dialect, serializer, end);
     [Fact] public Task AnEndedChildInAParentPastItsDeadlineRecordsNothing() => ChildWorkflowScenarios.AnEndedChildInAParentPastItsDeadlineRecordsNothing(_dialect);
     [Theory, InlineData("cancel"), InlineData("deadline"), InlineData("token")] public Task AReplayOfARecordedWaitIsFencedByItsParent(string by) => ChildWorkflowScenarios.AReplayOfARecordedWaitIsFencedByItsParent(_dialect, by);
     [Theory, InlineData("token"), InlineData("cancel")] public Task AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing(string by) => ChildWorkflowScenarios.AWaitWhoseParentLostItsTokenBeforeTheWriteRecordsNothing(_dialect, by);
