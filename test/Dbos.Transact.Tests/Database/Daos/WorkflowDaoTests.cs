@@ -171,7 +171,7 @@ internal static class WorkflowDaoTests
     {
         Assert.Equal(new WaitRecordRead(null, null, false), await dao.ReadWaitRecordAsync("parent", 0));
 
-        var token = (await db.InitWorkflowStatusAsync(Pending("parent"), 100, false, false)).OwnerXid;
+        var token = (await db.InitWorkflowStatusAsync(Pending("parent"), 100, false, false)).OwnerXid!;
         Assert.Equal(new WaitRecordRead("PENDING", token, false), await dao.ReadWaitRecordAsync("parent", 0));
 
         var record = new StepResult("parent", 0, "DBOS.getResult", Output: "out", ChildWorkflowId: "child", Serialization: "codec");
@@ -200,12 +200,12 @@ internal static class WorkflowDaoTests
             (ended.ParentStatus, ended.ParentOwnerXid, ended.ChildStatus, ended.ChildOutput, ended.ChildError, ended.ChildSerialization));
     }
 
-    // A recorded wait is inserted only while its parent is PENDING under the wait's token (any token for a wait
-    // without one), and only once: the first write stays.
+    // A recorded wait is inserted only while its parent is PENDING under the wait's token, and only once: the first
+    // write stays. An empty token is refused before any statement, as a child start refuses one.
     public static async Task AWaitRecordIsInsertedOnlyUnderItsParentsFenceAndOnlyOnce(
         SystemDatabase db, WorkflowDao dao, Func<string, WorkflowState, Task> setStoredState)
     {
-        var token = (await db.InitWorkflowStatusAsync(Pending("parent"), 100, false, false)).OwnerXid;
+        var token = (await db.InitWorkflowStatusAsync(Pending("parent"), 100, false, false)).OwnerXid!;
         StepResult Wait(int id, string output) => new("parent", id, "DBOS.getResult", Output: output, ChildWorkflowId: "child");
 
         Assert.False(await dao.InsertWaitRecordAsync(Wait(0, "first"), "a-later-execution", 1, 2));
@@ -215,11 +215,12 @@ internal static class WorkflowDaoTests
         Assert.False(await dao.InsertWaitRecordAsync(Wait(0, "second"), token, 1, 2));
         Assert.Equal("first", (await dao.ReadWaitRecordAsync("parent", 0)).Output);
 
-        Assert.True(await dao.InsertWaitRecordAsync(Wait(1, "untokened"), null, 1, 2));
+        await Assert.ThrowsAnyAsync<ArgumentException>(() => dao.InsertWaitRecordAsync(Wait(1, "untokened"), null!, 1, 2));
+        await Assert.ThrowsAnyAsync<ArgumentException>(() => dao.InsertWaitRecordAsync(Wait(1, "untokened"), "", 1, 2));
+        Assert.False((await dao.ReadWaitRecordAsync("parent", 1)).Found);
 
         await setStoredState("parent", WorkflowState.Cancelled);
         Assert.False(await dao.InsertWaitRecordAsync(Wait(2, "late"), token, 1, 2));
-        Assert.False(await dao.InsertWaitRecordAsync(Wait(2, "late"), null, 1, 2));
         Assert.False((await dao.ReadWaitRecordAsync("parent", 2)).Found);
     }
 

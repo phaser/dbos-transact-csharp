@@ -755,14 +755,16 @@ public sealed class PostgresWorkflowDao : WorkflowDao
     }
 
     public override async Task<bool> InsertWaitRecordAsync(
-        StepResult record, string? ownerXid, long startedAtEpochMs, long completedAtEpochMs, CancellationToken ct = default)
+        StepResult record, string ownerXid, long startedAtEpochMs, long completedAtEpochMs, CancellationToken ct = default)
     {
+        ArgumentNullException.ThrowIfNull(record);
+        ArgumentException.ThrowIfNullOrEmpty(ownerXid);
         // One statement. FOR NO KEY UPDATE waits for a concurrent claim of the parent's row to commit and then reads the owner it
         // installed, so the fence and the insert cannot be split by another writer (as a step's record).
         var sql = $"""
             WITH owner AS (
                 SELECT 1 FROM {_schemaPrefix}workflow_status
-                WHERE workflow_uuid = @WorkflowId AND status = 'PENDING' AND (@OwnerXid::text IS NULL OR owner_xid = @OwnerXid::text)
+                WHERE workflow_uuid = @WorkflowId AND status = 'PENDING' AND owner_xid = @OwnerXid
                 FOR NO KEY UPDATE
             )
             INSERT INTO {_schemaPrefix}operation_outputs

@@ -23,10 +23,9 @@ public sealed class RecordedWaitCallTests
     [Fact]
     public void NullableFields_CanBeNull()
     {
-        // A body without a token or a deadline, waiting on a handle without a live task.
-        var call = new RecordedWaitCall("parent", 0, null, null, "child", DbosJsonSerializer.Instance, null, null, false);
+        // A body without a deadline, waiting on a handle without a live task.
+        var call = new RecordedWaitCall("parent", 0, "token", null, "child", DbosJsonSerializer.Instance, null, null, false);
 
-        Assert.Null(call.OwnerXid);
         Assert.Null(call.DeadlineEpochMs);
         Assert.Null(call.Live);
         Assert.Null(call.AdmissionToken);

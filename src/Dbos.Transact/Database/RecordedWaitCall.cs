@@ -7,7 +7,10 @@ namespace Dbos.Transact.Database;
 /// </summary>
 /// <param name="ParentWorkflowId">The workflow whose body waits.</param>
 /// <param name="FunctionId">The function ID the wait took (synchronously, at its call).</param>
-/// <param name="OwnerXid">The body's owner token: the parent's fence (null for a row without one).</param>
+/// <param name="OwnerXid">
+/// The body's owner token: the parent's fence. Never empty: <see cref="SystemDatabase.AwaitRecordedEndAsync" /> refuses a
+/// call without one, as a child start does.
+/// </param>
 /// <param name="DeadlineEpochMs">The body's stored deadline, on <see cref="SystemDatabase.Clock" />.</param>
 /// <param name="AwaitedWorkflowId">The awaited workflow.</param>
 /// <param name="Serializer">The configured serializer: it reads an awaited row stored without a serialization.</param>
@@ -24,7 +27,7 @@ namespace Dbos.Transact.Database;
 internal sealed record RecordedWaitCall(
     string ParentWorkflowId,
     int FunctionId,
-    string? OwnerXid,
+    string OwnerXid,
     long? DeadlineEpochMs,
     string AwaitedWorkflowId,
     IDbosSerializer Serializer,

@@ -106,6 +106,22 @@ public sealed class SystemDatabaseTests
         Assert.Equal("FixedWorkflowDao does not support recorded waits.", ex.Message);
     }
 
+    // A recorded wait is taken only under its parent's owner token, as a child start: without one it is refused before
+    // any read, so no wait goes unfenced and no deadline cancels a row claimed since (issue #109).
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task AwaitRecordedEndAsync_AWaitWithoutItsParentsTokenIsRefusedBeforeAnyRead(string? ownerXid)
+    {
+        var dao = new WaitingWorkflowDao();
+        var db = new TestSystemDatabase(dao);
+
+        var ex = await Assert.ThrowsAsync<ArgumentException>(
+            () => db.AwaitRecordedEndAsync(Call(deadline: 1) with { OwnerXid = ownerXid! }, CancellationToken.None));
+        Assert.Contains("the parent's owner token is missing", ex.Message, StringComparison.Ordinal);
+        Assert.Equal((0, 0, null), (dao.RecordReads, dao.Polls, dao.CancelledUnder));
+    }
+
     // A recorded wait polls each poll interval, cut to the time left before its parent's deadline; at the deadline it
     // cancels its parent under its token (issue #109).
     [Fact]
@@ -154,11 +170,16 @@ public sealed class SystemDatabaseTests
     private sealed class WaitingWorkflowDao() : FixedWorkflowDao(null)
     {
         private int _polls;
+        private int _recordReads;
         public int Polls => Volatile.Read(ref _polls);
+        public int RecordReads => Volatile.Read(ref _recordReads);
         public string? CancelledUnder { get; private set; }
 
-        public override Task<WaitRecordRead> ReadWaitRecordAsync(string p, int f, CancellationToken ct = default) =>
-            Task.FromResult(new WaitRecordRead("PENDING", "token", false));
+        public override Task<WaitRecordRead> ReadWaitRecordAsync(string p, int f, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref _recordReads);
+            return Task.FromResult(new WaitRecordRead("PENDING", "token", false));
+        }
 
         public override Task<WaitPollRead> ReadWaitPollAsync(string p, string c, CancellationToken ct = default)
         {

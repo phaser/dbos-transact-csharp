@@ -529,7 +529,7 @@ public sealed class DbosExecutor : IAsyncDisposable
         DbosContext context, int functionId, string workflowId, Task? live, string? admissionToken, bool missingIsAnEnd,
         CancellationToken ct) =>
         _db.AwaitRecordedEndAsync(new RecordedWaitCall(
-            context.WorkflowId!, functionId, context.OwnerXid, context.DeadlineEpochMs, workflowId, _serializer, live,
+            context.WorkflowId!, functionId, context.OwnerXid ?? string.Empty, context.DeadlineEpochMs, workflowId, _serializer, live,
             admissionToken, missingIsAnEnd), ct);
 
     /// <summary>

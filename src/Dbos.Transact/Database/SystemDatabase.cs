@@ -258,6 +258,11 @@ public abstract class SystemDatabase : IAsyncDisposable
     /// </summary>
     internal async Task<WaitEnd> AwaitRecordedEndAsync(RecordedWaitCall call, CancellationToken ct)
     {
+        ArgumentNullException.ThrowIfNull(call);
+        if (string.IsNullOrEmpty(call.OwnerXid))
+            throw new ArgumentException(
+                $"A wait of workflow {call.ParentWorkflowId} is recorded only by the execution that owns it: the parent's owner token is missing.",
+                nameof(call));
         var startedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         ct.ThrowIfCancellationRequested();
         var recorded = await DbRetryAsync(
@@ -306,10 +311,8 @@ public abstract class SystemDatabase : IAsyncDisposable
 
         if (WaitBeforeDeadlineCancel is { } beforeCancel)
             await beforeCancel(ct).ConfigureAwait(false);
-        var cancelled = call.OwnerXid is null
-            ? await CancelPendingAsync(call.ParentWorkflowId, ct).ConfigureAwait(false)
-            : await CancelOwnedWorkflowAsync(call.ParentWorkflowId, call.OwnerXid, ct).ConfigureAwait(false);
-        if (cancelled)
+        // Only the parent's own attempt: a row claimed again since (another token) is not cancelled.
+        if (await CancelOwnedWorkflowAsync(call.ParentWorkflowId, call.OwnerXid, ct).ConfigureAwait(false))
             throw new DbosWorkflowCancelledException(call.ParentWorkflowId);
 
         // The cancel changed nothing: the parent was cancelled, or lost its token, just before it. Read which.
@@ -324,17 +327,11 @@ public abstract class SystemDatabase : IAsyncDisposable
         if (parentStatus == WorkflowState.Cancelled.ToDbString())
             throw new DbosWorkflowCancelledException(call.ParentWorkflowId);
         if (parentStatus != WorkflowState.Pending.ToDbString()
-            || (call.OwnerXid is not null && !string.Equals(parentOwnerXid, call.OwnerXid, StringComparison.Ordinal)))
+            || !string.Equals(parentOwnerXid, call.OwnerXid, StringComparison.Ordinal))
             throw new DbosWorkflowOwnershipLostException(call.ParentWorkflowId);
     }
 
     // A parent without a token: cancelled while it is still PENDING.
-    private async Task<bool> CancelPendingAsync(string workflowId, CancellationToken ct)
-    {
-        await CancelWorkflowsAsync([workflowId], ct).ConfigureAwait(false);
-        return true;
-    }
-
     // Records the end at the wait's function ID, under the parent's fence. A write that inserted nothing (a lost reply
     // of this wait's own write, a racer, or the fence) reads the row there with the fence, and validates it.
     private async Task<WaitEnd> RecordAsync(RecordedWaitCall call, WaitEnd end, long startedAt, CancellationToken ct)

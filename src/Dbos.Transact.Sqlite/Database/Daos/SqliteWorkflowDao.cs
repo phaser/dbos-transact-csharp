@@ -761,8 +761,10 @@ public sealed class SqliteWorkflowDao : WorkflowDao
     }
 
     public override async Task<bool> InsertWaitRecordAsync(
-        StepResult record, string? ownerXid, long startedAtEpochMs, long completedAtEpochMs, CancellationToken ct = default)
+        StepResult record, string ownerXid, long startedAtEpochMs, long completedAtEpochMs, CancellationToken ct = default)
     {
+        ArgumentNullException.ThrowIfNull(record);
+        ArgumentException.ThrowIfNullOrEmpty(ownerXid);
         // One statement, so the fence and the insert cannot be split by another writer (SQLite has one writer at a time).
         var sql = $"""
             INSERT INTO operation_outputs
@@ -771,7 +773,7 @@ public sealed class SqliteWorkflowDao : WorkflowDao
                 @WorkflowId, @FunctionId, @FunctionName, @Output, @Error, @ChildWorkflowId, @StartedAt, @CompletedAt, @Serialization
             WHERE EXISTS (
                 SELECT 1 FROM workflow_status
-                WHERE workflow_uuid = @WorkflowId AND status = 'PENDING' AND (@OwnerXid IS NULL OR owner_xid = @OwnerXid))
+                WHERE workflow_uuid = @WorkflowId AND status = 'PENDING' AND owner_xid = @OwnerXid)
             ON CONFLICT (workflow_uuid, function_id) DO NOTHING
             """;
         await using var connection = _connectionFactory();
