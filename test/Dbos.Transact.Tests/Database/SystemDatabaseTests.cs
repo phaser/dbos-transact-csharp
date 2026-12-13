@@ -163,6 +163,36 @@ public sealed class SystemDatabaseTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => db.AwaitRecordedEndAsync(Call(deadline: null), caller.Token));
     }
 
+    // D110-2: a caller's token that fired during a poll, or during the read after a refused write, wins over what that
+    // read finds (here the parent's token gone).
+    [Theory]
+    [InlineData("a-poll")]
+    [InlineData("the-read-after-a-refused-write")]
+    public async Task AwaitRecordedEndAsync_ACancelDuringAReadWinsOverTheLostFenceItFinds(string read)
+    {
+        using var caller = new CancellationTokenSource();
+        var lost = new WaitRecordRead("PENDING", "a-later-attempt", false);
+        var dao = new ScriptedWorkflowDao(
+            recordRead: k =>
+            {
+                if (k == 1)
+                    return new WaitRecordRead("PENDING", "token", false);
+                caller.Cancel();
+                return lost;
+            },
+            poll: () =>
+            {
+                if (read != "a-poll")
+                    return new WaitPollRead("PENDING", "token", "SUCCESS", DbosJsonSerializer.Instance.Serialize(7), null, DbosJsonSerializer.Instance.Name);
+                caller.Cancel();
+                return new WaitPollRead("PENDING", "a-later-attempt", "PENDING");
+            });
+        var db = new TestSystemDatabase(dao);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => db.AwaitRecordedEndAsync(Call(deadline: null), caller.Token));
+        Assert.Equal(read == "a-poll" ? 0 : 1, dao.InsertAttempts);
+    }
+
     // D110-2: just before its write, the wait reads the caller's token again: one that fired after the poll records
     // nothing.
     [Fact]
@@ -300,6 +330,27 @@ public sealed class SystemDatabaseTests
         {
             CancelledUnder = x;
             return Task.FromResult(true);
+        }
+    }
+
+    // Each read of the wait's record answers as `recordRead` says for its number (from 1), each poll as `poll` says, and
+    // each insert inserts nothing (a refused write).
+    private sealed class ScriptedWorkflowDao(Func<int, WaitRecordRead> recordRead, Func<WaitPollRead> poll) : FixedWorkflowDao(null)
+    {
+        private int _recordReads;
+        private int _insertAttempts;
+        public int InsertAttempts => Volatile.Read(ref _insertAttempts);
+
+        public override Task<WaitRecordRead> ReadWaitRecordAsync(string p, int f, CancellationToken ct = default) =>
+            Task.FromResult(recordRead(Interlocked.Increment(ref _recordReads)));
+
+        public override Task<WaitPollRead> ReadWaitPollAsync(string p, string c, CancellationToken ct = default) =>
+            Task.FromResult(poll());
+
+        public override Task<bool> InsertWaitRecordAsync(StepResult record, string ownerXid, long s, long e, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref _insertAttempts);
+            return Task.FromResult(false);
         }
     }
 
