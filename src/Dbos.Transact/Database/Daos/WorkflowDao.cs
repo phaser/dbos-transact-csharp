@@ -341,6 +341,15 @@ public abstract class WorkflowDao
     /// </summary>
     public abstract Task CancelWorkflowsAsync(IReadOnlyList<string> workflowIds, CancellationToken ct = default);
 
+    /// <summary>
+    /// Returns the CANCELLED workflows to a queue as ENQUEUED, in one statement, so a queue worker runs them: the queue
+    /// named here, else the workflow's own queue, else the internal queue (the order of Java's <c>resumeWorkflows</c>). A
+    /// workflow that was started directly has no queue, so without a queue argument it goes to the internal queue, which
+    /// every launched instance serves (#125). A row in any other state is not changed, an orphaned PENDING one too.
+    /// Besides the status and the queue, only <c>updated_at</c> changes: its recovery attempts, deadline, deduplication
+    /// ID and partition key stay (Java and Python clear the first three). A statement that fails, as on a deduplication ID that another workflow holds
+    /// on the named queue, changes no row.
+    /// </summary>
     public abstract Task ResumeWorkflowsAsync(IReadOnlyList<string> workflowIds, string? queueName, CancellationToken ct = default);
 
     public abstract Task DeleteWorkflowsAsync(IReadOnlyList<string> workflowIds, bool deleteChildren, CancellationToken ct = default);

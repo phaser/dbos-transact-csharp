@@ -136,4 +136,18 @@ public sealed class PostgresWorkflowDaoTests : IClassFixture<PostgresFixture>
         await using var db = await CreateAsync();
         await WorkflowDaoTests.AWaitRecordIsInsertedOnlyUnderItsParentsFenceAndOnlyOnce(db, new PostgresWorkflowDao(() => new NpgsqlConnection(_fixture.ConnectionString), _schema), SetStoredStateAsync);
     }
+
+    [Fact]
+    public async Task Resume_AResumeMovesOnlyACancelledRow()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AResumeMovesOnlyACancelledRow(db, SetStoredStateAsync);
+    }
+
+    [Fact]
+    public async Task Resume_AResumeThatMeetsADeduplicationIdOnTheNamedQueueChangesNoRow()
+    {
+        await using var db = await CreateAsync();
+        await WorkflowDaoTests.AResumeThatMeetsADeduplicationIdOnTheNamedQueueChangesNoRow(db);
+    }
 }

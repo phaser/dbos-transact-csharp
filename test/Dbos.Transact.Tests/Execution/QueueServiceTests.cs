@@ -101,9 +101,10 @@ file static class AbandonedRows
     }
 
     // Counts earlier recoveries of a PENDING row. A recovery start never takes a row that holds an owner token, so each
-    // round revokes the token first (a cancel, then a resume to PENDING with none); the recovery start then takes the
+    // round revokes the token first (a cancel, then the fixture's PENDING with none); the recovery start then takes the
     // row and counts one attempt.
-    public static async Task AddAttemptsAsync(SystemDatabase db, string id, string executorId, string appVersion, int attempts)
+    public static async Task AddAttemptsAsync(
+        SystemDatabase db, string id, string executorId, string appVersion, int attempts, Func<string, Task> pendingWithNoToken)
     {
         var row = new WorkflowStatusInternal(
             WorkflowId: id, WorkflowName: "RunAsync", ClassName: nameof(QueueWorkflowHost), InstanceName: null,
@@ -114,7 +115,7 @@ file static class AbandonedRows
         for (var i = 0; i < attempts; i++)
         {
             await db.CancelWorkflowsAsync([id]);
-            await db.ResumeWorkflowsAsync([id], queueName: null);
+            await pendingWithNoToken(id);
             var start = await db.InitWorkflowStatusAsync(row, maxRetries: 100, isRecoveryRequest: true, isDequeuedRequest: false);
             Assert.True(start.ShouldExecuteOnThisExecutor);
         }
@@ -235,7 +236,7 @@ file static class QueueServiceTests
 
     // The dead-letter cutoff is attempts > MaxRecoveryAttempts + 1. A workflow past it is dead-lettered on its queue;
     // its sibling at the cutoff runs.
-    public static async Task AnExhaustedWorkflowIsDeadLetteredOnItsQueueAndItsSiblingAtTheCutoffRuns(SystemDatabase db)
+    public static async Task AnExhaustedWorkflowIsDeadLetteredOnItsQueueAndItsSiblingAtTheCutoffRuns(SystemDatabase db, Func<string, Task> pendingWithNoToken)
     {
         var deadExecutor = Unique("dead");
         var version = Unique("v");
@@ -249,8 +250,8 @@ file static class QueueServiceTests
         var exhausted = await AbandonedRows.SeedAsync(db, deadExecutor, version, "RunAsync", inputs, DbosJsonSerializer.Instance.Name);
         var atCutoff = await AbandonedRows.SeedAsync(db, deadExecutor, version, "RunAsync", inputs, DbosJsonSerializer.Instance.Name);
         // Seeded with 1 attempt each. The queue's claim adds one: 4 + 1 = 5 > 4 for one, 3 + 1 = 4 for the other.
-        await AbandonedRows.AddAttemptsAsync(db, exhausted, deadExecutor, version, 3);
-        await AbandonedRows.AddAttemptsAsync(db, atCutoff, deadExecutor, version, 2);
+        await AbandonedRows.AddAttemptsAsync(db, exhausted, deadExecutor, version, 3, pendingWithNoToken);
+        await AbandonedRows.AddAttemptsAsync(db, atCutoff, deadExecutor, version, 2, pendingWithNoToken);
 
         await executor.RecoverPendingWorkflowsAsync([deadExecutor], version, CancellationToken.None);
         await using var queueService = new QueueService(executor, db);
@@ -420,7 +421,8 @@ public sealed class PostgresQueueServiceTests : IClassFixture<PostgresFixture>, 
     public async Task AnExhaustedWorkflowIsDeadLetteredOnItsQueueAndItsSiblingAtTheCutoffRuns()
     {
         await using var db = OpenDb();
-        await QueueServiceTests.AnExhaustedWorkflowIsDeadLetteredOnItsQueueAndItsSiblingAtTheCutoffRuns(db);
+        await QueueServiceTests.AnExhaustedWorkflowIsDeadLetteredOnItsQueueAndItsSiblingAtTheCutoffRuns(
+            db, id => PendingWithNoToken.OnPostgresAsync(_fixture.ConnectionString, Schema, id));
     }
 
     [Fact]
@@ -516,7 +518,8 @@ public sealed class SqliteQueueServiceTests : IAsyncLifetime, IDisposable
     public async Task AnExhaustedWorkflowIsDeadLetteredOnItsQueueAndItsSiblingAtTheCutoffRuns()
     {
         await using var db = OpenDb();
-        await QueueServiceTests.AnExhaustedWorkflowIsDeadLetteredOnItsQueueAndItsSiblingAtTheCutoffRuns(db);
+        await QueueServiceTests.AnExhaustedWorkflowIsDeadLetteredOnItsQueueAndItsSiblingAtTheCutoffRuns(
+            db, id => PendingWithNoToken.OnSqliteAsync(_fixture.ConnectionString, id));
     }
 
     [Fact]

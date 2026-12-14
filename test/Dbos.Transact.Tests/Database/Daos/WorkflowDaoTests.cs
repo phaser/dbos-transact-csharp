@@ -224,6 +224,64 @@ internal static class WorkflowDaoTests
         Assert.False((await dao.ReadWaitRecordAsync("parent", 2)).Found);
     }
 
+    // #125 (E127-5): a resume moves a CANCELLED row only, to ENQUEUED on the queue it names. A row in any other state
+    // keeps its status and its queue: PENDING with or without an owner token, ENQUEUED, DELAYED, and every end.
+    public static async Task AResumeMovesOnlyACancelledRow(SystemDatabase db, Func<string, WorkflowState, Task> setStoredState)
+    {
+        await db.InitWorkflowStatusAsync(Pending("direct-owned"), maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
+        (string Id, WorkflowState State)[] queued =
+        [
+            ("pending-no-token", WorkflowState.Pending),
+            ("enqueued", WorkflowState.Enqueued),
+            ("delayed", WorkflowState.Delayed),
+            ("success", WorkflowState.Success),
+            ("error", WorkflowState.Error),
+            ("max-recovery", WorkflowState.MaxRecoveryAttemptsExceeded),
+            ("cancelled", WorkflowState.Cancelled),
+        ];
+        foreach (var (id, state) in queued)
+        {
+            await db.InitWorkflowStatusAsync(Pending(id) with { QueueName = "home" }, maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
+            await setStoredState(id, state);
+        }
+
+        await db.ResumeWorkflowsAsync(["direct-owned", .. queued.Select(q => q.Id)], queueName: "elsewhere");
+
+        var direct = await db.GetWorkflowClaimAsync("direct-owned");
+        Assert.Equal(WorkflowState.Pending, direct!.Status);
+        Assert.NotNull(direct.OwnerXid);
+        Assert.Null((await db.GetWorkflowStatusAsync("direct-owned"))!.QueueName);
+        foreach (var (id, state) in queued)
+        {
+            var row = (await db.GetWorkflowStatusAsync(id))!;
+            var expected = state == WorkflowState.Cancelled ? (WorkflowState.Enqueued, "elsewhere") : (state, "home");
+            Assert.Equal((id, expected.Item1, expected.Item2), (id, row.Status, row.QueueName));
+        }
+    }
+
+    // #125 (E127-3): a resume keeps the deduplication ID. On a queue where another workflow holds the same ID, the
+    // statement fails and changes no row: each workflow it named stays CANCELLED on its own queue, and can be resumed
+    // without that queue.
+    public static async Task AResumeThatMeetsADeduplicationIdOnTheNamedQueueChangesNoRow(SystemDatabase db)
+    {
+        await db.InitWorkflowStatusAsync(Pending("dedup-first") with { QueueName = "first", DeduplicationId = "dedup" }, maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
+        await db.InitWorkflowStatusAsync(Pending("dedup-second") with { QueueName = "second", DeduplicationId = "dedup" }, maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
+        await db.InitWorkflowStatusAsync(Pending("direct"), maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
+        await db.CancelWorkflowsAsync(["dedup-first", "direct"]);
+
+        await Assert.ThrowsAnyAsync<Exception>(() => db.ResumeWorkflowsAsync(["dedup-first", "direct"], queueName: "second"));
+
+        var first = (await db.GetWorkflowStatusAsync("dedup-first"))!;
+        var direct = (await db.GetWorkflowStatusAsync("direct"))!;
+        Assert.Equal((WorkflowState.Cancelled, "first"), (first.Status, first.QueueName));
+        Assert.Equal((WorkflowState.Cancelled, (string?)null), (direct.Status, direct.QueueName));
+        Assert.Equal((WorkflowState.Enqueued, "second"), ((await db.GetWorkflowStatusAsync("dedup-second"))!.Status, (await db.GetWorkflowStatusAsync("dedup-second"))!.QueueName));
+
+        await db.ResumeWorkflowsAsync(["dedup-first"], queueName: null);
+        first = (await db.GetWorkflowStatusAsync("dedup-first"))!;
+        Assert.Equal((WorkflowState.Enqueued, "first"), (first.Status, first.QueueName));
+    }
+
     private static async Task SeedAsync(SystemDatabase db, Func<string, WorkflowState, Task> setStoredState)
     {
         (string Id, WorkflowState State)[] workflows =

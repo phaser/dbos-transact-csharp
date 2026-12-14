@@ -359,6 +359,19 @@ public sealed class Dbos : IAsyncDisposable
         return _systemDatabase!.CancelWorkflowsAsync(workflowIds, ct);
     }
 
+    /// <summary>
+    /// Resumes a CANCELLED workflow: its row becomes ENQUEUED on <paramref name="queueName" />, else on its own queue,
+    /// else on the internal queue, and a worker of that queue runs its body again, which replays the checkpoints of the
+    /// steps already recorded. A row in any other state is not changed. The queue needs a worker that can claim the workflow (registered, of its
+    /// application version and serialization) and, if the queue is partitioned, a partition key on the row; otherwise
+    /// the workflow stays ENQUEUED. The resume keeps the row's recovery attempts, deadline and deduplication ID, so the
+    /// claim reads them as they were: a deadline that has passed cancels the workflow again before its body; the claim
+    /// counts one more attempt, and a count then past <c>MaxRecoveryAttempts</c> + 1 (the first run and its recoveries)
+    /// dead-letters it; and a timeout without a deadline gives a deadline of the claim's time plus the timeout. A deduplication ID that another workflow holds on <paramref name="queueName" /> fails the
+    /// resume, which then changes nothing. A cancel revokes the running body's ownership; it does not stop the body.
+    /// Until a fenced write of that body fails, it can still run side effects, new steps and step retries, also while a
+    /// worker runs the resumed workflow; its checkpoints and its end are refused.
+    /// </summary>
     public async Task<WorkflowHandle<T>> ResumeWorkflowAsync<T>(
         string workflowId, string? queueName = null, CancellationToken ct = default)
     {

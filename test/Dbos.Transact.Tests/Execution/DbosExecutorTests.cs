@@ -707,7 +707,7 @@ file static class DbosExecutorTests
 
     // A write under an owner token needs the row PENDING under that token. A cancel clears the token, so a resume to
     // PENDING does not give it back; and once the owner recorded the outcome, the token records nothing more.
-    public static async Task FencedWritesNeedThePendingRowAndItsToken(SystemDatabase db)
+    public static async Task FencedWritesNeedThePendingRowAndItsToken(SystemDatabase db, Func<string, Task> pendingWithNoToken)
     {
         var executorId = Unique("exec");
         var version = Unique("v");
@@ -715,7 +715,7 @@ file static class DbosExecutorTests
 
         var (resumed, revoked) = await SeedOwnedAsync(db, executorId, version);
         await db.CancelWorkflowsAsync([resumed]);
-        await db.ResumeWorkflowsAsync([resumed], queueName: null);
+        await pendingWithNoToken(resumed);
         Assert.Equal(WorkflowState.Pending, (await StatusAsync(db, resumed)).Status);
         await Assert.ThrowsAsync<DbosWorkflowOwnershipLostException>(() => db.RecordStepResultAsync(step(resumed), 0, revoked));
         await Assert.ThrowsAsync<DbosWorkflowOwnershipLostException>(() => db.RecordWorkflowOutputAsync(resumed, "2", revoked));
@@ -838,7 +838,7 @@ file static class DbosExecutorTests
     // The recovery and dequeue flags reach the dialect's init. A flagged start takes a PENDING row that holds no owner
     // token (a resumed one here) and counts one attempt. It never takes a row that holds a token: it counts nothing and
     // does not execute. A plain start of an existing workflow counts none.
-    public static async Task ARecoveryOrADequeueStartTakesOnlyAPendingRowWithNoToken(SystemDatabase db)
+    public static async Task ARecoveryOrADequeueStartTakesOnlyAPendingRowWithNoToken(SystemDatabase db, Func<string, Task> pendingWithNoToken)
     {
         var executorId = Unique("exec");
         var version = Unique("v");
@@ -852,7 +852,7 @@ file static class DbosExecutorTests
         async Task RevokeAsync()
         {
             await db.CancelWorkflowsAsync([id]);
-            await db.ResumeWorkflowsAsync([id], queueName: null); // PENDING again, with no token
+            await pendingWithNoToken(id); // PENDING again, with no token
         }
 
         // Held by the start that wrote it: neither flag takes it.
@@ -1053,8 +1053,66 @@ file static class DbosExecutorTests
     // The largest MaxRecoveryAttempts, 2,147,483,645 (RecoveryAttemptCount.MaxSettableLimit; a larger one is refused
     // at registration), lets a workflow run up to its last attempt, 2,147,483,646, with nothing overflowing on the way:
     // on a claimed start and on a recovery start alike.
-    public static async Task TheLargestMaxRecoveryAttemptsRunsAWorkflowUpToItsLastAttempt(
+    // #125 (E127-2): a resume returns a cancelled workflow to a queue and changes nothing else on its row (Java and
+    // Python also clear its attempts, deadline and deduplication ID). The claim then reads the row as it was: an expired
+    // deadline cancels the workflow again before its body; a recovery count at the limit dead-letters it; a row with a
+    // timeout and no deadline gets the claim's time plus the timeout, and runs.
+    public static async Task AResumedWorkflowsClaimReadsItsDeadlineAndAttemptsAsTheyWere(
         SystemDatabase db, Func<string, long?, Task> setStoredAttempts)
+    {
+        var executorId = Unique("exec");
+        var version = Unique("v");
+        var runner = RecoveryRunner.Start(db, executorId, version, offset: 1, maxRecoveryAttempts: 3);
+        runner.Gate.Release.SetResult();
+        var internalQueue = new Queue(Constants.DbosInternalQueue);
+        async Task<string> CancelledAsync(TimeSpan? timeout, DateTimeOffset? deadline)
+        {
+            var id = Guid.NewGuid().ToString();
+            await db.InitWorkflowStatusAsync(
+                DirectStart(id, executorId, version) with { Timeout = timeout, Deadline = deadline },
+                maxRetries: 3, isRecoveryRequest: false, isDequeuedRequest: false);
+            await db.CancelWorkflowsAsync([id]);
+            return id;
+        }
+        async Task<string> ResumedAndClaimedAsync(string id)
+        {
+            await db.ResumeWorkflowsAsync([id], queueName: null);
+            var token = Guid.NewGuid().ToString();
+            Assert.Equal([id], await ClaimAsync(db, runner.Executor, internalQueue, token));
+            return token;
+        }
+
+        var expiredAt = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 60_000);
+        var expired = await CancelledAsync(TimeSpan.FromMinutes(1), expiredAt);
+        var expiredToken = await ResumedAndClaimedAsync(expired);
+        await runner.Executor.ExecuteClaimedWorkflowAsync(expired, expiredToken, CancellationToken.None);
+        var cancelledAgain = await StatusAsync(db, expired);
+        Assert.Equal((WorkflowState.Cancelled, expiredAt), (cancelledAgain.Status, cancelledAgain.Deadline));
+        Assert.Equal(0, runner.Steps.InvocationCount); // its body never began
+
+        var exhausted = await CancelledAsync(timeout: null, deadline: null);
+        await setStoredAttempts(exhausted, 4); // the first run and 3 recoveries: the claim counts a fifth attempt
+        var exhaustedToken = await ResumedAndClaimedAsync(exhausted);
+        await Assert.ThrowsAsync<DbosMaxRecoveryAttemptsExceededException>(
+            () => runner.Executor.ExecuteClaimedWorkflowAsync(exhausted, exhaustedToken, CancellationToken.None));
+        Assert.Equal(WorkflowState.MaxRecoveryAttemptsExceeded, (await StatusAsync(db, exhausted)).Status);
+        Assert.Equal(0, runner.Steps.InvocationCount);
+
+        var tenMinutes = TimeSpan.FromMinutes(10);
+        var timedOnly = await CancelledAsync(tenMinutes, deadline: null);
+        await db.ResumeWorkflowsAsync([timedOnly], queueName: null);
+        Assert.Null((await StatusAsync(db, timedOnly)).Deadline); // the resume sets none
+        var before = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var timedToken = Guid.NewGuid().ToString();
+        Assert.Equal([timedOnly], await ClaimAsync(db, runner.Executor, internalQueue, timedToken));
+        var after = DateTimeOffset.UtcNow;
+        Assert.InRange((await StatusAsync(db, timedOnly)).Deadline!.Value, before + tenMinutes, after + tenMinutes);
+        var run = await runner.Executor.ExecuteClaimedWorkflowAsync(timedOnly, timedToken, CancellationToken.None);
+        Assert.Equal(7, Assert.IsType<int>(await run!.GetResultAsync().WaitAsync(Patience)));
+    }
+
+    public static async Task TheLargestMaxRecoveryAttemptsRunsAWorkflowUpToItsLastAttempt(
+        SystemDatabase db, Func<string, long?, Task> setStoredAttempts, Func<string, Task> pendingWithNoToken)
     {
         var executorId = Unique("exec");
         var version = Unique("v");
@@ -1075,7 +1133,7 @@ file static class DbosExecutorTests
 
         var (resumed, _) = await SeedOwnedAsync(db, executorId, version);
         await db.CancelWorkflowsAsync([resumed]);
-        await db.ResumeWorkflowsAsync([resumed], queueName: null); // PENDING with no token: a recovery start takes it
+        await pendingWithNoToken(resumed); // PENDING with no token: a recovery start takes it
         await setStoredAttempts(resumed, RecoveryAttemptCount.MaxSettableLimit);
         var start = await db.InitWorkflowStatusAsync(
             DirectStart(resumed, executorId, version), maxRetries: RecoveryAttemptCount.MaxSettableLimit,
@@ -1093,7 +1151,8 @@ file static class DbosExecutorTests
     // (by another runtime, say) reads back as int.MaxValue and dead-letters as cleanly, on a claim and on a flagged
     // public start.
     public static async Task AttemptsSaturateAtIntMaxValueAndDeadLetterCleanly(
-        SystemDatabase db, Func<string, long?, Task> setStoredAttempts, Func<string, Task<long?>> storedAttempts)
+        SystemDatabase db, Func<string, long?, Task> setStoredAttempts, Func<string, Task<long?>> storedAttempts,
+        Func<string, Task> pendingWithNoToken)
     {
         var executorId = Unique("exec");
         var version = Unique("v");
@@ -1139,7 +1198,7 @@ file static class DbosExecutorTests
 
         var (resumed, _) = await SeedOwnedAsync(db, executorId, version);
         await db.CancelWorkflowsAsync([resumed]);
-        await db.ResumeWorkflowsAsync([resumed], queueName: null); // PENDING with no token: a flagged start takes it
+        await pendingWithNoToken(resumed); // PENDING with no token: a flagged start takes it
         await setStoredAttempts(resumed, int.MaxValue + 5L);
         await AssertDeadLetteredAsync(resumed, () => runner.Executor.StartWorkflowAsync<int>(
             runner.Workflow, args: [5], options: new StartWorkflowOptions { WorkflowId = resumed }, isDequeuedRequest: true));
@@ -1152,7 +1211,8 @@ file static class DbosExecutorTests
     // adding to it, so such a row dead-letters cleanly. Neither fails the poll: a sibling claimed beside them runs. The
     // queue's claim and a recovery start (the init) are checked alike.
     public static async Task ANullOrA64BitAttemptCountIsCountedWithoutFailingThePoll(
-        SystemDatabase db, Func<string, long?, Task> setStoredAttempts, Func<string, Task<long?>> storedAttempts)
+        SystemDatabase db, Func<string, long?, Task> setStoredAttempts, Func<string, Task<long?>> storedAttempts,
+        Func<string, Task> pendingWithNoToken)
     {
         var executorId = Unique("exec");
         var version = Unique("v");
@@ -1195,7 +1255,7 @@ file static class DbosExecutorTests
         {
             var (id, _) = await SeedOwnedAsync(db, executorId, version);
             await db.CancelWorkflowsAsync([id]);
-            await db.ResumeWorkflowsAsync([id], queueName: null);
+            await pendingWithNoToken(id);
             await setStoredAttempts(id, attempts);
             return id;
         }
@@ -1213,13 +1273,13 @@ file static class DbosExecutorTests
     // Only the write that dead-letters a workflow knows its limit: the row does not store it. A later start that finds
     // the workflow dead-lettered, a plain one or a stale recovery or dequeue start, reports the limit as unknown,
     // whatever limit it was given, and changes nothing.
-    public static async Task ALaterStartOfADeadLetteredWorkflowReportsItsLimitAsUnknown(SystemDatabase db)
+    public static async Task ALaterStartOfADeadLetteredWorkflowReportsItsLimitAsUnknown(SystemDatabase db, Func<string, Task> pendingWithNoToken)
     {
         var executorId = Unique("exec");
         var version = Unique("v");
         var (id, _) = await SeedOwnedAsync(db, executorId, version);
         await db.CancelWorkflowsAsync([id]);
-        await db.ResumeWorkflowsAsync([id], queueName: null); // PENDING with no token, one attempt
+        await pendingWithNoToken(id); // PENDING with no token, one attempt
         var marked = await Assert.ThrowsAsync<DbosMaxRecoveryAttemptsExceededException>(() => db.InitWorkflowStatusAsync(
             DirectStart(id, executorId, version), maxRetries: 0, isRecoveryRequest: true, isDequeuedRequest: false));
         Assert.Equal((0, true), (marked.MaxRetries, marked.IsMaxRetriesKnown));
@@ -1281,7 +1341,7 @@ file static class DbosExecutorTests
     // that would not run it writes nothing: one that cannot read its codec is refused, and one given a queue runs no
     // body here. Neither leaves a token, an attempt or its executor ID on the row, so an executor that reads the codec
     // takes it with a flagged start, with no restart, and runs it once.
-    public static async Task AFlaggedStartThatWouldNotRunARowWritesNothing(SystemDatabase db)
+    public static async Task AFlaggedStartThatWouldNotRunARowWritesNothing(SystemDatabase db, Func<string, Task> pendingWithNoToken)
     {
         var version = Unique("v");
         var codec = new RenamedJsonSerializer("custom_codec");
@@ -1295,7 +1355,7 @@ file static class DbosExecutorTests
             DirectStart(id, writer, version) with { Serialization = codec.Name },
             maxRetries: 100, isRecoveryRequest: false, isDequeuedRequest: false);
         await db.CancelWorkflowsAsync([id]);
-        await db.ResumeWorkflowsAsync([id], queueName: null); // PENDING with no token
+        await pendingWithNoToken(id); // PENDING with no token
         async Task AssertUntouchedAsync()
         {
             var claim = await db.GetWorkflowClaimAsync(id);
@@ -1491,6 +1551,9 @@ public sealed class PostgresDbosExecutorTests : IClassFixture<PostgresFixture>, 
 
     private PostgresSystemDatabase OpenDb() => new(_fixture.ConnectionString, Schema);
 
+    private Task PendingWithNoTokenAsync(string workflowId) =>
+        PendingWithNoToken.OnPostgresAsync(_fixture.ConnectionString, Schema, workflowId);
+
     // Writes and reads the stored attempt count as it is (NULL included), past what the DAOs read back.
     private async Task SetStoredAttemptsAsync(string workflowId, long? attempts)
     {
@@ -1566,7 +1629,7 @@ public sealed class PostgresDbosExecutorTests : IClassFixture<PostgresFixture>, 
     public async Task ARecoveryOrADequeueStartTakesOnlyAPendingRowWithNoToken()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.ARecoveryOrADequeueStartTakesOnlyAPendingRowWithNoToken(db);
+        await DbosExecutorTests.ARecoveryOrADequeueStartTakesOnlyAPendingRowWithNoToken(db, PendingWithNoTokenAsync);
     }
 
     [Fact]
@@ -1601,28 +1664,35 @@ public sealed class PostgresDbosExecutorTests : IClassFixture<PostgresFixture>, 
     public async Task TheLargestMaxRecoveryAttemptsRunsAWorkflowUpToItsLastAttempt()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.TheLargestMaxRecoveryAttemptsRunsAWorkflowUpToItsLastAttempt(db, SetStoredAttemptsAsync);
+        await DbosExecutorTests.TheLargestMaxRecoveryAttemptsRunsAWorkflowUpToItsLastAttempt(db, SetStoredAttemptsAsync, PendingWithNoTokenAsync);
+    }
+
+    [Fact]
+    public async Task AResumedWorkflowsClaimReadsItsDeadlineAndAttemptsAsTheyWere()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.AResumedWorkflowsClaimReadsItsDeadlineAndAttemptsAsTheyWere(db, SetStoredAttemptsAsync);
     }
 
     [Fact]
     public async Task AttemptsSaturateAtIntMaxValueAndDeadLetterCleanly()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.AttemptsSaturateAtIntMaxValueAndDeadLetterCleanly(db, SetStoredAttemptsAsync, StoredAttemptsAsync);
+        await DbosExecutorTests.AttemptsSaturateAtIntMaxValueAndDeadLetterCleanly(db, SetStoredAttemptsAsync, StoredAttemptsAsync, PendingWithNoTokenAsync);
     }
 
     [Fact]
     public async Task ANullOrA64BitAttemptCountIsCountedWithoutFailingThePoll()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.ANullOrA64BitAttemptCountIsCountedWithoutFailingThePoll(db, SetStoredAttemptsAsync, StoredAttemptsAsync);
+        await DbosExecutorTests.ANullOrA64BitAttemptCountIsCountedWithoutFailingThePoll(db, SetStoredAttemptsAsync, StoredAttemptsAsync, PendingWithNoTokenAsync);
     }
 
     [Fact]
     public async Task ALaterStartOfADeadLetteredWorkflowReportsItsLimitAsUnknown()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.ALaterStartOfADeadLetteredWorkflowReportsItsLimitAsUnknown(db);
+        await DbosExecutorTests.ALaterStartOfADeadLetteredWorkflowReportsItsLimitAsUnknown(db, PendingWithNoTokenAsync);
     }
 
     [Fact]
@@ -1636,7 +1706,7 @@ public sealed class PostgresDbosExecutorTests : IClassFixture<PostgresFixture>, 
     public async Task AFlaggedStartThatWouldNotRunARowWritesNothing()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.AFlaggedStartThatWouldNotRunARowWritesNothing(db);
+        await DbosExecutorTests.AFlaggedStartThatWouldNotRunARowWritesNothing(db, PendingWithNoTokenAsync);
     }
 
     [Fact]
@@ -1692,7 +1762,7 @@ public sealed class PostgresDbosExecutorTests : IClassFixture<PostgresFixture>, 
     public async Task FencedWritesNeedThePendingRowAndItsToken()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.FencedWritesNeedThePendingRowAndItsToken(db);
+        await DbosExecutorTests.FencedWritesNeedThePendingRowAndItsToken(db, PendingWithNoTokenAsync);
     }
 
     [Fact]
@@ -1736,6 +1806,8 @@ public sealed class SqliteDbosExecutorTests : IAsyncLifetime, IDisposable
     public void Dispose() { _fixture.Dispose(); GC.SuppressFinalize(this); }
 
     private SqliteSystemDatabase OpenDb() => new(_fixture.ConnectionString);
+
+    private Task PendingWithNoTokenAsync(string workflowId) => PendingWithNoToken.OnSqliteAsync(_fixture.ConnectionString, workflowId);
 
     // Writes and reads the stored attempt count as it is (NULL included), past what the DAOs read back.
     private async Task SetStoredAttemptsAsync(string workflowId, long? attempts)
@@ -1812,7 +1884,7 @@ public sealed class SqliteDbosExecutorTests : IAsyncLifetime, IDisposable
     public async Task ARecoveryOrADequeueStartTakesOnlyAPendingRowWithNoToken()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.ARecoveryOrADequeueStartTakesOnlyAPendingRowWithNoToken(db);
+        await DbosExecutorTests.ARecoveryOrADequeueStartTakesOnlyAPendingRowWithNoToken(db, PendingWithNoTokenAsync);
     }
 
     [Fact]
@@ -1847,28 +1919,35 @@ public sealed class SqliteDbosExecutorTests : IAsyncLifetime, IDisposable
     public async Task TheLargestMaxRecoveryAttemptsRunsAWorkflowUpToItsLastAttempt()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.TheLargestMaxRecoveryAttemptsRunsAWorkflowUpToItsLastAttempt(db, SetStoredAttemptsAsync);
+        await DbosExecutorTests.TheLargestMaxRecoveryAttemptsRunsAWorkflowUpToItsLastAttempt(db, SetStoredAttemptsAsync, PendingWithNoTokenAsync);
+    }
+
+    [Fact]
+    public async Task AResumedWorkflowsClaimReadsItsDeadlineAndAttemptsAsTheyWere()
+    {
+        await using var db = OpenDb();
+        await DbosExecutorTests.AResumedWorkflowsClaimReadsItsDeadlineAndAttemptsAsTheyWere(db, SetStoredAttemptsAsync);
     }
 
     [Fact]
     public async Task AttemptsSaturateAtIntMaxValueAndDeadLetterCleanly()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.AttemptsSaturateAtIntMaxValueAndDeadLetterCleanly(db, SetStoredAttemptsAsync, StoredAttemptsAsync);
+        await DbosExecutorTests.AttemptsSaturateAtIntMaxValueAndDeadLetterCleanly(db, SetStoredAttemptsAsync, StoredAttemptsAsync, PendingWithNoTokenAsync);
     }
 
     [Fact]
     public async Task ANullOrA64BitAttemptCountIsCountedWithoutFailingThePoll()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.ANullOrA64BitAttemptCountIsCountedWithoutFailingThePoll(db, SetStoredAttemptsAsync, StoredAttemptsAsync);
+        await DbosExecutorTests.ANullOrA64BitAttemptCountIsCountedWithoutFailingThePoll(db, SetStoredAttemptsAsync, StoredAttemptsAsync, PendingWithNoTokenAsync);
     }
 
     [Fact]
     public async Task ALaterStartOfADeadLetteredWorkflowReportsItsLimitAsUnknown()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.ALaterStartOfADeadLetteredWorkflowReportsItsLimitAsUnknown(db);
+        await DbosExecutorTests.ALaterStartOfADeadLetteredWorkflowReportsItsLimitAsUnknown(db, PendingWithNoTokenAsync);
     }
 
     [Fact]
@@ -1882,7 +1961,7 @@ public sealed class SqliteDbosExecutorTests : IAsyncLifetime, IDisposable
     public async Task AFlaggedStartThatWouldNotRunARowWritesNothing()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.AFlaggedStartThatWouldNotRunARowWritesNothing(db);
+        await DbosExecutorTests.AFlaggedStartThatWouldNotRunARowWritesNothing(db, PendingWithNoTokenAsync);
     }
 
     [Fact]
@@ -1938,7 +2017,7 @@ public sealed class SqliteDbosExecutorTests : IAsyncLifetime, IDisposable
     public async Task FencedWritesNeedThePendingRowAndItsToken()
     {
         await using var db = OpenDb();
-        await DbosExecutorTests.FencedWritesNeedThePendingRowAndItsToken(db);
+        await DbosExecutorTests.FencedWritesNeedThePendingRowAndItsToken(db, PendingWithNoTokenAsync);
     }
 
     [Fact]

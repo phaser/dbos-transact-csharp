@@ -91,6 +91,7 @@ public sealed class DbosClient : IAsyncDisposable
         return _systemDatabase.CancelWorkflowsAsync(workflowIds, ct);
     }
 
+    /// <inheritdoc cref="Dbos.ResumeWorkflowAsync{T}(string, string?, CancellationToken)" />
     public async Task<WorkflowHandle<T>> ResumeWorkflowAsync<T>(
         string workflowId, string? queueName = null, CancellationToken ct = default)
     {

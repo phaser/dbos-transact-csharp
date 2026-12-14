@@ -418,8 +418,8 @@ public sealed class PostgresWorkflowDao : WorkflowDao
     {
         var sql = $"""
             UPDATE {_schemaPrefix}workflow_status
-            SET status = CASE WHEN queue_name IS NOT NULL THEN 'ENQUEUED' ELSE 'PENDING' END,
-                queue_name = COALESCE(@QueueName, queue_name),
+            SET status = 'ENQUEUED',
+                queue_name = COALESCE(@QueueName, queue_name, @InternalQueue),
                 updated_at = (EXTRACT(epoch FROM now()) * 1000::numeric)::bigint
             WHERE workflow_uuid = ANY(@WorkflowIds)
               AND status = 'CANCELLED'
@@ -427,7 +427,12 @@ public sealed class PostgresWorkflowDao : WorkflowDao
         await using var connection = _connectionFactory();
         await connection.OpenAsync(ct);
         await connection.ExecuteAsync(
-            new CommandDefinition(sql, new { WorkflowIds = workflowIds.ToArray(), QueueName = queueName }, cancellationToken: ct));
+            new CommandDefinition(sql, new
+            {
+                WorkflowIds = workflowIds.ToArray(),
+                QueueName = queueName,
+                InternalQueue = Constants.DbosInternalQueue,
+            }, cancellationToken: ct));
     }
 
     // ── InitWorkflowStatus ────────────────────────────────────────────────────
